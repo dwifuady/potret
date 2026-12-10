@@ -1,9 +1,31 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.kotlin.serialization)
 }
+
+val localKeystorePropsFile = rootProject.file("keystore/keystore.properties")
+val localKeystoreProps = Properties().apply {
+    if (localKeystorePropsFile.exists()) {
+        localKeystorePropsFile.inputStream().use { load(it) }
+    }
+}
+val releaseStorePath = System.getenv("POTRET_KEYSTORE_PATH")
+    ?: localKeystoreProps.getProperty("storeFile")?.let { rootProject.file("keystore/$it").absolutePath }
+val releaseStorePassword = System.getenv("POTRET_KEYSTORE_PASSWORD")
+    ?: localKeystoreProps.getProperty("storePassword")
+val releaseKeyAlias = System.getenv("POTRET_KEY_ALIAS")
+    ?: localKeystoreProps.getProperty("keyAlias")
+val releaseKeyPassword = System.getenv("POTRET_KEY_PASSWORD")
+    ?: localKeystoreProps.getProperty("keyPassword")
+val hasReleaseSigning = !releaseStorePath.isNullOrBlank() &&
+    file(releaseStorePath).exists() &&
+    !releaseStorePassword.isNullOrBlank() &&
+    !releaseKeyAlias.isNullOrBlank() &&
+    !releaseKeyPassword.isNullOrBlank()
 
 android {
     namespace = "com.potret.app"
@@ -13,11 +35,22 @@ android {
         applicationId = "com.potret.app"
         minSdk = 33
         targetSdk = 35
-        versionCode = 18
-        versionName = "0.7.0"
+        versionCode = 19
+        versionName = "0.7.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
+        }
+    }
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseStorePath!!)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
         }
     }
 
@@ -28,7 +61,11 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (hasReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 

@@ -1,0 +1,79 @@
+name: Build & Publish Release APK
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.7.1). Leave blank to derive from versionName."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure gradlew is executable
+        run: chmod +x ./gradlew
+
+      - name: Enforce No-Comments Ratchet Lint
+        run: ./gradlew checkNoComments --console=plain
+
+      - name: Decode Release Keystore
+        if: ${{ secrets.POTRET_KEYSTORE_BASE64 != '' }}
+        env:
+          POTRET_KEYSTORE_BASE64: ${{ secrets.POTRET_KEYSTORE_BASE64 }}
+        run: |
+          echo "$POTRET_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/potret-release.jks"
+          echo "POTRET_KEYSTORE_PATH=$RUNNER_TEMP/potret-release.jks" >> "$GITHUB_ENV"
+
+      - name: Build Signed Release APK
+        env:
+          POTRET_KEYSTORE_PASSWORD: ${{ secrets.POTRET_KEYSTORE_PASSWORD }}
+          POTRET_KEY_ALIAS: ${{ secrets.POTRET_KEY_ALIAS }}
+          POTRET_KEY_PASSWORD: ${{ secrets.POTRET_KEY_PASSWORD }}
+        run: ./gradlew assembleRelease --console=plain
+
+      - name: Resolve Release Tag & Rename APK
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+            if [ -z "$TAG" ]; then
+              VER=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts)
+              TAG="v${VER}"
+            fi
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          APK_NAME="Potret-${TAG}.apk"
+          cp app/build/outputs/apk/release/app-release.apk "${RUNNER_TEMP}/${APK_NAME}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "apk_path=${RUNNER_TEMP}/${APK_NAME}" >> "$GITHUB_OUTPUT"
+          echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: "Potret ${{ steps.meta.outputs.tag }}"
+          generate_release_notes: true
+          files: ${{ steps.meta.outputs.apk_path }}

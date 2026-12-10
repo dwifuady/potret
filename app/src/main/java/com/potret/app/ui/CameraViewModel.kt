@@ -30,6 +30,9 @@ import com.potret.app.depth.DepthMap
 import com.potret.app.hardware.CameraHardwareProbe
 import com.potret.app.hardware.HardwareProbeReport
 import com.potret.app.raw.FilmRawSettings
+import com.potret.app.update.AppUpdater
+import com.potret.app.update.AvailableRelease
+import com.potret.app.update.InstallLaunchResult
 import com.potret.app.video.AudioMicMode
 import com.potret.app.video.CinemaFrameMode
 import com.potret.app.video.DualViewLayout
@@ -64,6 +67,16 @@ data class DepthStudioState(
     val fStop: Float = 2.8f,
     val showOriginal: Boolean = false,
     val statusMessage: String? = null
+)
+
+data class AppUpdateUiState(
+    val isChecking: Boolean = false,
+    val availableRelease: AvailableRelease? = null,
+    val isDownloading: Boolean = false,
+    val downloadProgress: Float = 0f,
+    val downloadedApkPath: String? = null,
+    val statusText: String? = null,
+    val bannerDismissed: Boolean = false
 )
 
 data class CameraUiState(
@@ -106,7 +119,8 @@ data class CameraUiState(
     val recentMedia: List<RecentMediaItem> = emptyList(),
     val shutterFlashTick: Int = 0,
     val toastMessage: String? = null,
-    val depthStudio: DepthStudioState = DepthStudioState()
+    val depthStudio: DepthStudioState = DepthStudioState(),
+    val appUpdate: AppUpdateUiState = AppUpdateUiState()
 ) {
     val activeLookDisplayName: String
         get() = activeCustomLut?.name ?: look.displayName
@@ -297,6 +311,119 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }
             loadMostRecentPhoto()
             updateSaliencySamplingFlag()
+            checkForAppUpdates(manual = false)
+        }
+    }
+
+    fun checkForAppUpdates(manual: Boolean = true) {
+        if (_uiState.value.appUpdate.isChecking || _uiState.value.appUpdate.isDownloading) return
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    appUpdate = it.appUpdate.copy(
+                        isChecking = true,
+                        statusText = if (manual) "Checking GitHub Releases..." else it.appUpdate.statusText
+                    )
+                )
+            }
+            val result = AppUpdater.checkForUpdate()
+            if (result.isSuccess) {
+                val rel = result.getOrNull()
+                _uiState.update {
+                    it.copy(
+                        appUpdate = it.appUpdate.copy(
+                            isChecking = false,
+                            availableRelease = rel,
+                            bannerDismissed = if (rel != null && manual) false else it.appUpdate.bannerDismissed,
+                            statusText = if (rel != null) {
+                                "Update v${rel.versionName} available"
+                            } else if (manual) {
+                                "You're up to date"
+                            } else {
+                                null
+                            }
+                        )
+                    )
+                }
+                if (manual && rel == null) {
+                    showToast("Potret is up to date")
+                }
+            } else {
+                _uiState.update {
+                    it.copy(
+                        appUpdate = it.appUpdate.copy(
+                            isChecking = false,
+                            statusText = if (manual) "Update check failed" else null
+                        )
+                    )
+                }
+                if (manual) {
+                    showToast("Couldn't reach GitHub Releases")
+                }
+            }
+        }
+    }
+
+    fun dismissUpdateBanner() {
+        _uiState.update { it.copy(appUpdate = it.appUpdate.copy(bannerDismissed = true)) }
+    }
+
+    fun downloadAndInstallUpdate() {
+        val upd = _uiState.value.appUpdate
+        val release = upd.availableRelease ?: return
+        if (upd.isDownloading) return
+
+        val existingFile = upd.downloadedApkPath?.let { java.io.File(it) }?.takeIf { it.exists() }
+        if (existingFile != null) {
+            val res = AppUpdater.launchInstall(appContext, existingFile)
+            if (res == InstallLaunchResult.NEEDS_INSTALL_PERMISSION) {
+                showToast("Allow installing updates from Potret, then tap Install again")
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    appUpdate = it.appUpdate.copy(
+                        isDownloading = true,
+                        downloadProgress = 0f,
+                        statusText = "Downloading v${release.versionName}..."
+                    )
+                )
+            }
+            val result = AppUpdater.downloadUpdateApk(appContext, release) { progress ->
+                _uiState.update {
+                    it.copy(appUpdate = it.appUpdate.copy(downloadProgress = progress))
+                }
+            }
+            if (result.isSuccess) {
+                val apkFile = result.getOrThrow()
+                _uiState.update {
+                    it.copy(
+                        appUpdate = it.appUpdate.copy(
+                            isDownloading = false,
+                            downloadProgress = 1f,
+                            downloadedApkPath = apkFile.absolutePath,
+                            statusText = "Ready to install v${release.versionName}"
+                        )
+                    )
+                }
+                val launchRes = AppUpdater.launchInstall(appContext, apkFile)
+                if (launchRes == InstallLaunchResult.NEEDS_INSTALL_PERMISSION) {
+                    showToast("Allow installing updates from Potret, then tap Install again")
+                }
+            } else {
+                _uiState.update {
+                    it.copy(
+                        appUpdate = it.appUpdate.copy(
+                            isDownloading = false,
+                            statusText = "Download failed: ${result.exceptionOrNull()?.message ?: "Check internet"}"
+                        )
+                    )
+                }
+                showToast("Update download failed")
+            }
         }
     }
 

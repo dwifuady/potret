@@ -4,7 +4,7 @@ A Leica-inspired, minimal Android camera app built for **stock Xiaomi 15 (`dada`
 
 Designed around a matte obsidian viewfinder, progressive disclosure, and direct Camera2 + OpenGL ES 3.0 control over Xiaomi 15's triple rear lenses (`14mm` / `23mm` / `59mm`) and front camera.
 
-## Features (`v0.7.0`)
+## Features (`v0.7.1`)
 
 ### Photo & Film RAW
 - **GPU-Accelerated Scene-Linear `FILM RAW` Engine**: Captures `RAW_SENSOR` frames routed directly to the active physical lens (`0.6x` 14mm, `1x` 23mm, `2.6x` 59mm, `5x`) with timestamp-keyed `TotalCaptureResult` pairing, processed via an OpenGL ES 3.0 tile-streamed GPU shader on Adreno 830 (with multi-threaded CPU fallback) featuring Malvar-Heutler demosaicing, optical black-floor haze removal, 2-tier scene-linear red-orange halation, a photographic 11-EV AgX film print curve, and density-aware 35mm grain.
@@ -23,18 +23,19 @@ Designed around a matte obsidian viewfinder, progressive disclosure, and direct 
 - **Curved Zoom Wheel**: Log-space damped transitions across `0.6x · 1x · 2.6x · 5x`, pinch zoom, and tap-active-pill / drag tactile zoom arc.
 - **Composition Coach**: Horizon & top-down flat-lay level sensor, Smart Frame subject target ring (Camera2 face eye-line priority + 64×48 saliency fallback), rule-of-thirds grid, and a 4-card Quick Framing Guide.
 - **Hardware Diagnostics**: Built-in Xiaomi 15 Camera2 capability probe with one-tap JSON export.
+- **In-App Auto-Updates**: Quietly checks GitHub Releases (`dwifuady/potret`) for newer versions and downloads/installs signed APKs directly inside Settings → App Updates.
 
-## Build & Sideload
+## Build, Release & Sideload
 
 Requires JDK 17 and Android SDK (`compileSdk = 35`, `minSdk = 33`, `arm64-v8a`).
 
 ```powershell
-.\gradlew.bat assembleDebug
+.\gradlew.bat assembleRelease
 ```
 
-Output APK: `app\build\outputs\apk\debug\app-debug.apk`
+Output APK: `app\build\outputs\apk\release\app-release.apk`
 
-Install via ADB (`adb install -r app\build\outputs\apk\debug\app-debug.apk`) or copy the APK directly onto your device.
+Tagging a commit (`git tag v0.7.1 && git push origin v0.7.1`) or triggering **Build & Publish Release APK** in GitHub Actions automatically runs `checkNoComments`, signs `Potret-<tag>.apk`, and publishes a GitHub Release that installed copies pick up via in-app auto-update.
 
 ## Architecture & Code Hygiene
 - **ADRs**: Non-obvious engineering decisions live in [`docs/adr/`](./docs/adr/README.md).

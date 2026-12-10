@@ -59,12 +59,14 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.SystemUpdateAlt
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.WbSunny
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -103,6 +105,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.potret.app.BuildConfig
 import com.potret.app.camera.CaptureMode
 import com.potret.app.camera.FlashMode
 import com.potret.app.coach.LevelState
@@ -689,20 +692,32 @@ fun CameraScreen(
                     }
 
                     if (!state.runtime.isRecording) {
-                        IconButton(
-                            onClick = { viewModel.setSettingsSheetOpen(true) },
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .background(PotretColors.PillBg)
-                                .border(1.dp, PotretColors.PillBorder, CircleShape)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Tune,
-                                contentDescription = "Settings",
-                                tint = PotretColors.WarmWhite,
-                                modifier = Modifier.size(19.dp).rotate(iconRotation)
-                            )
+                        Box {
+                            IconButton(
+                                onClick = { viewModel.setSettingsSheetOpen(true) },
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(CircleShape)
+                                    .background(PotretColors.PillBg)
+                                    .border(1.dp, PotretColors.PillBorder, CircleShape)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Tune,
+                                    contentDescription = "Settings",
+                                    tint = PotretColors.WarmWhite,
+                                    modifier = Modifier.size(19.dp).rotate(iconRotation)
+                                )
+                            }
+                            if (state.appUpdate.availableRelease != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(9.dp)
+                                        .align(Alignment.TopEnd)
+                                        .clip(CircleShape)
+                                        .background(PotretColors.FocusGold)
+                                        .border(1.5.dp, PotretColors.Obsidian, CircleShape)
+                                )
+                            }
                         }
                     }
                 }
@@ -1228,6 +1243,9 @@ fun CameraScreen(
                     filmRawSettings = state.filmRawSettings,
                     onToggleFilmRaw = { viewModel.toggleFilmRaw() },
                     onUpdateFilmRawSettings = { h, g -> viewModel.updateFilmRawSettings(h, g) },
+                    appUpdate = state.appUpdate,
+                    onCheckUpdates = { viewModel.checkForAppUpdates(manual = true) },
+                    onInstallUpdate = { viewModel.downloadAndInstallUpdate() },
                     report = viewModel.hardwareReport,
                     onCopyJson = {
                         clipboard.setText(AnnotatedString(viewModel.hardwareReportJson))
@@ -2042,6 +2060,9 @@ private fun SettingsAndHardwareSheet(
     filmRawSettings: com.potret.app.raw.FilmRawSettings,
     onToggleFilmRaw: () -> Unit,
     onUpdateFilmRawSettings: (Float, Float) -> Unit,
+    appUpdate: AppUpdateUiState,
+    onCheckUpdates: () -> Unit,
+    onInstallUpdate: () -> Unit,
     report: com.potret.app.hardware.HardwareProbeReport,
     onCopyJson: () -> Unit
 ) {
@@ -2258,6 +2279,122 @@ private fun SettingsAndHardwareSheet(
                     checkedThumbColor = PotretColors.WarmWhite,
                     checkedTrackColor = PotretColors.FocusGold
                 )
+            )
+        }
+
+        Spacer(modifier = Modifier.height(18.dp))
+        HorizontalDivider(color = PotretColors.PillBorder)
+        Spacer(modifier = Modifier.height(18.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column {
+                Text(
+                    text = "APP UPDATES",
+                    color = PotretColors.MutedText,
+                    fontSize = 11.sp,
+                    letterSpacing = 1.8.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "Potret v${BuildConfig.VERSION_NAME}",
+                    color = PotretColors.WarmWhite,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color(0xFF24242A))
+                    .clickable(enabled = !appUpdate.isChecking && !appUpdate.isDownloading) { onCheckUpdates() }
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+            ) {
+                Text(
+                    text = if (appUpdate.isChecking) "Checking..." else "Check Updates",
+                    color = PotretColors.WarmWhite,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+        }
+
+        val rel = appUpdate.availableRelease
+        if (rel != null) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(PotretColors.Obsidian)
+                    .border(1.dp, PotretColors.FocusGold.copy(alpha = 0.65f), RoundedCornerShape(14.dp))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.SystemUpdateAlt,
+                        contentDescription = null,
+                        tint = PotretColors.FocusGold,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = "Potret v${rel.versionName} available",
+                        color = PotretColors.FocusGold,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                if (rel.releaseNotes.isNotBlank()) {
+                    Text(
+                        text = rel.releaseNotes.take(220),
+                        color = PotretColors.MutedText,
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp
+                    )
+                }
+                if (appUpdate.isDownloading) {
+                    LinearProgressIndicator(
+                        progress = { appUpdate.downloadProgress },
+                        modifier = Modifier.fillMaxWidth(),
+                        color = PotretColors.FocusGold,
+                        trackColor = Color(0xFF26262C)
+                    )
+                    Text(
+                        text = "Downloading... ${(appUpdate.downloadProgress * 100).toInt()}%",
+                        color = PotretColors.WarmWhite,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(PotretColors.FocusGold)
+                            .clickable(onClick = onInstallUpdate)
+                            .padding(horizontal = 14.dp, vertical = 9.dp)
+                    ) {
+                        Text(
+                            text = if (appUpdate.downloadedApkPath != null) "Install v${rel.versionName}" else "Download & Install",
+                            color = PotretColors.Obsidian,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+        } else if (!appUpdate.statusText.isNullOrBlank()) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = appUpdate.statusText,
+                color = PotretColors.MutedText,
+                fontSize = 12.sp
             )
         }
 
