@@ -177,6 +177,7 @@ class CameraController(
 
     private var previewSurfaceTexture: SurfaceTexture? = null
     private var previewInputSurface: Surface? = null
+    private var previewInputSurfaceOwner: SurfaceTexture? = null
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
     private var imageReader: ImageReader? = null
@@ -280,6 +281,11 @@ class CameraController(
     private var lastZoomDispatchMs = 0L
     private var zoomAnimator: ValueAnimator? = null
     private var sessionGeneration = 0L
+    private var consecutiveCameraErrors = 0
+    private var pendingReopenSessionRunnable: Runnable? = null
+    private var pendingReopenCameraRunnable: Runnable? = null
+    private val deferredCloseReaders = mutableListOf<ImageReader>()
+    private val deferredReleaseSurfaces = mutableListOf<Surface>()
 
     private val orientationListener = object : OrientationEventListener(context) {
         override fun onOrientationChanged(orientation: Int) {
@@ -1414,19 +1420,32 @@ class CameraController(
 
     private fun reopenCamera() {
         cameraHandler.post {
+            pendingReopenSessionRunnable?.let { cameraHandler.removeCallbacks(it) }
+            pendingReopenSessionRunnable = null
+            pendingReopenCameraRunnable?.let { cameraHandler.removeCallbacks(it) }
             closeCameraInternal()
-            if (isActive && previewSurfaceTexture != null) {
-                openCameraInternal()
+            val task = Runnable {
+                pendingReopenCameraRunnable = null
+                if (isActive && previewSurfaceTexture != null && cameraDevice == null && !isOpeningCamera) {
+                    openCameraInternal()
+                }
             }
+            pendingReopenCameraRunnable = task
+            cameraHandler.postDelayed(task, 80L)
         }
     }
 
     private fun reopenSession() {
         cameraHandler.post {
-            closeSessionInternal()
-            if (isActive && cameraDevice != null && previewSurfaceTexture != null) {
-                createSessionInternal()
+            pendingReopenSessionRunnable?.let { cameraHandler.removeCallbacks(it) }
+            val task = Runnable {
+                pendingReopenSessionRunnable = null
+                if (isActive && cameraDevice != null && previewSurfaceTexture != null) {
+                    createSessionInternal()
+                }
             }
+            pendingReopenSessionRunnable = task
+            cameraHandler.postDelayed(task, 35L)
         }
     }
 
@@ -1471,19 +1490,31 @@ class CameraController(
 
                 override fun onDisconnected(camera: CameraDevice) {
                     isOpeningCamera = false
-                    camera.close()
+                    runCatching { camera.close() }
                     if (cameraDevice === camera) {
                         cameraDevice = null
+                        captureSession = null
+                        flushDeferredResources()
+                    }
+                    if (isActive && consecutiveCameraErrors < 3) {
+                        consecutiveCameraErrors++
+                        scheduleCameraRecovery(260L)
                     }
                 }
 
                 override fun onError(camera: CameraDevice, error: Int) {
                     isOpeningCamera = false
-                    camera.close()
+                    runCatching { camera.close() }
                     if (cameraDevice === camera) {
                         cameraDevice = null
+                        captureSession = null
+                        flushDeferredResources()
                     }
-                    if (isActive) {
+                    Log.w(TAG, "Camera2 device error $error (attempt ${consecutiveCameraErrors + 1})")
+                    if (isActive && consecutiveCameraErrors < 3) {
+                        consecutiveCameraErrors++
+                        scheduleCameraRecovery(260L)
+                    } else if (isActive) {
                         onError("Camera2 error code: $error")
                     }
                 }
@@ -1497,12 +1528,24 @@ class CameraController(
         }
     }
 
+    private fun scheduleCameraRecovery(delayMs: Long) {
+        pendingReopenCameraRunnable?.let { cameraHandler.removeCallbacks(it) }
+        val task = Runnable {
+            pendingReopenCameraRunnable = null
+            if (isActive && previewSurfaceTexture != null && cameraDevice == null && !isOpeningCamera) {
+                openCameraInternal()
+            }
+        }
+        pendingReopenCameraRunnable = task
+        cameraHandler.postDelayed(task, delayMs)
+    }
+
     private fun createSessionInternal() {
         val device = cameraDevice ?: return
         val chars = currentCharacteristics ?: return
         val st = previewSurfaceTexture ?: return
 
-        closeSessionInternal()
+        prepareSessionSwitchInternal()
         val myGen = ++sessionGeneration
 
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return
@@ -1550,7 +1593,11 @@ class CameraController(
             isFront = useFrontCamera
         )
         st.setDefaultBufferSize(chosenPreview.width, chosenPreview.height)
-        previewInputSurface = Surface(st)
+        if (previewInputSurface == null || previewInputSurface?.isValid != true || previewInputSurfaceOwner !== st) {
+            previewInputSurface?.let { deferredReleaseSurfaces.add(it) }
+            previewInputSurface = Surface(st)
+            previewInputSurfaceOwner = st
+        }
 
         val supportsHlg = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES)
             ?.supportedProfiles
@@ -1729,7 +1776,9 @@ class CameraController(
                         runCatching { session.close() }
                         return
                     }
+                    consecutiveCameraErrors = 0
                     captureSession = session
+                    flushDeferredResources()
                     updateRepeatingRequest()
                     if (isDualVideo) {
                         openSecondaryFrontCameraInternal()
@@ -1784,7 +1833,10 @@ class CameraController(
                             onError("Film RAW not accepted on this lens; using Standard mode")
                             createSessionInternal()
                         }
-                        else -> onError("Failed to configure camera session")
+                        else -> {
+                            flushDeferredResources()
+                            onError("Failed to configure camera session")
+                        }
                     }
                 }
             }
@@ -2497,7 +2549,7 @@ class CameraController(
         }
     }
 
-    private fun closeSessionInternal() {
+    private fun prepareSessionSwitchInternal() {
         sessionGeneration++
         rawSweepRunnable?.let { cameraHandler.removeCallbacks(it) }
         rawSweepRunnable = null
@@ -2507,6 +2559,38 @@ class CameraController(
         pendingRawFrames.clear()
         pendingRawResults.clear()
         pendingRawFrameInsertedAtMs.clear()
+        runCatching { captureSession?.stopRepeating() }
+        captureSession = null
+        imageReader?.let { deferredCloseReaders.add(it) }
+        imageReader = null
+        rawImageReader?.let { deferredCloseReaders.add(it) }
+        rawImageReader = null
+    }
+
+    private fun flushDeferredResources() {
+        if (deferredCloseReaders.isNotEmpty()) {
+            deferredCloseReaders.forEach { r -> runCatching { r.close() } }
+            deferredCloseReaders.clear()
+        }
+        if (deferredReleaseSurfaces.isNotEmpty()) {
+            deferredReleaseSurfaces.forEach { s -> runCatching { s.release() } }
+            deferredReleaseSurfaces.clear()
+        }
+    }
+
+    private fun closeSessionInternal() {
+        sessionGeneration++
+        pendingReopenSessionRunnable?.let { cameraHandler.removeCallbacks(it) }
+        pendingReopenSessionRunnable = null
+        rawSweepRunnable?.let { cameraHandler.removeCallbacks(it) }
+        rawSweepRunnable = null
+        rawBurstTimeoutRunnable?.let { cameraHandler.removeCallbacks(it) }
+        rawBurstTimeoutRunnable = null
+        activeRawBurst = null
+        pendingRawFrames.clear()
+        pendingRawResults.clear()
+        pendingRawFrameInsertedAtMs.clear()
+        runCatching { captureSession?.stopRepeating() }
         runCatching { captureSession?.close() }
         captureSession = null
         runCatching { imageReader?.close() }
@@ -2515,9 +2599,13 @@ class CameraController(
         rawImageReader = null
         runCatching { previewInputSurface?.release() }
         previewInputSurface = null
+        previewInputSurfaceOwner = null
+        flushDeferredResources()
     }
 
     private fun closeCameraInternal() {
+        pendingReopenCameraRunnable?.let { cameraHandler.removeCallbacks(it) }
+        pendingReopenCameraRunnable = null
         isOpeningCamera = false
         closeSecondaryCameraInternal()
         closeSessionInternal()
