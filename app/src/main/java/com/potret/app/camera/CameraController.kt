@@ -1,5 +1,7 @@
 package com.potret.app.camera
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.ContentValues
@@ -645,10 +647,12 @@ class CameraController(
         if (isSessionUsingFilmRaw && !useFrontCamera) {
             val targetPhys = desiredPhysicalIdForZoom(clamped)
             if (targetPhys != null && targetPhys != boundFilmRawPhysicalId) {
+                val fromZoom = currentZoom
                 mainHandler.post { zoomAnimator?.cancel() }
                 currentZoom = clamped
                 emitRuntimeInfo()
-                reopenSession()
+                renderer.beginLensTransition(fromZoom = fromZoom, toZoom = clamped)
+                reopenSession(immediate = true)
                 return
             }
         }
@@ -663,6 +667,13 @@ class CameraController(
             val endLog = ln(clamped)
             val logDist = abs(endLog - startLog)
             val durationMs = (360f + logDist * 110f).toLong().coerceIn(360L, 580L)
+            val crossesPhysicalLens = !useFrontCamera &&
+                !isRecording &&
+                !isSessionUsingFilmRaw &&
+                desiredPhysicalIdForZoom(start) != desiredPhysicalIdForZoom(clamped)
+            if (crossesPhysicalLens) {
+                renderer.setHandoffCaptureActive(true)
+            }
 
             zoomAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
                 duration = durationMs
@@ -673,12 +684,26 @@ class CameraController(
                     val isEnd = anim.animatedFraction >= 0.999f
                     setZoomImmediate(zoom, force = isEnd)
                 }
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: Animator) {
+                        if (crossesPhysicalLens) {
+                            renderer.setHandoffCaptureActive(false)
+                        }
+                    }
+
+                    override fun onAnimationCancel(animation: Animator) {
+                        if (crossesPhysicalLens) {
+                            renderer.setHandoffCaptureActive(false)
+                        }
+                    }
+                })
                 start()
             }
         }
     }
 
     fun setZoomImmediate(targetRatio: Float, force: Boolean = false) {
+        val prevZoom = currentZoom
         val clamped = targetRatio.coerceIn(minZoom, maxZoom)
         currentZoom = clamped
         emitRuntimeInfo()
@@ -686,7 +711,8 @@ class CameraController(
         if (isSessionUsingFilmRaw && !useFrontCamera) {
             val targetPhys = desiredPhysicalIdForZoom(clamped)
             if (targetPhys != null && targetPhys != boundFilmRawPhysicalId) {
-                reopenSession()
+                renderer.beginLensTransition(fromZoom = prevZoom, toZoom = clamped)
+                reopenSession(immediate = false)
                 return
             }
         }
@@ -1435,9 +1461,16 @@ class CameraController(
         }
     }
 
-    private fun reopenSession() {
+    private fun reopenSession(immediate: Boolean = false) {
         cameraHandler.post {
             pendingReopenSessionRunnable?.let { cameraHandler.removeCallbacks(it) }
+            pendingReopenSessionRunnable = null
+            if (immediate) {
+                if (isActive && cameraDevice != null && previewSurfaceTexture != null) {
+                    createSessionInternal()
+                }
+                return@post
+            }
             val task = Runnable {
                 pendingReopenSessionRunnable = null
                 if (isActive && cameraDevice != null && previewSurfaceTexture != null) {
@@ -1780,6 +1813,7 @@ class CameraController(
                     captureSession = session
                     flushDeferredResources()
                     updateRepeatingRequest()
+                    renderer.notifyLensSessionReady()
                     if (isDualVideo) {
                         openSecondaryFrontCameraInternal()
                     }
@@ -1835,6 +1869,7 @@ class CameraController(
                         }
                         else -> {
                             flushDeferredResources()
+                            renderer.cancelLensTransition()
                             onError("Failed to configure camera session")
                         }
                     }
@@ -2249,8 +2284,12 @@ class CameraController(
 
             val physId = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
             if (physId != activePhysicalId) {
+                val prevPhys = activePhysicalId
                 activePhysicalId = physId
                 renderer.setActiveLensRole(lensRoleForPhysicalId(physId))
+                if (prevPhys != null && physId != null && !isSessionUsingFilmRaw && !isRecording) {
+                    renderer.triggerHandoffCrossfade(110L)
+                }
                 emitRuntimeInfo()
             }
 
@@ -2606,6 +2645,8 @@ class CameraController(
     private fun closeCameraInternal() {
         pendingReopenCameraRunnable?.let { cameraHandler.removeCallbacks(it) }
         pendingReopenCameraRunnable = null
+        renderer.setHandoffCaptureActive(false)
+        renderer.cancelLensTransition()
         isOpeningCamera = false
         closeSecondaryCameraInternal()
         closeSessionInternal()

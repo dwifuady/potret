@@ -13,6 +13,7 @@ import android.opengl.GLES30
 import android.opengl.Matrix
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import com.potret.app.color.ColorLook
@@ -26,7 +27,11 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlin.math.PI
+import kotlin.math.exp
+import kotlin.math.ln
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 private data class PendingSnapshotRequest(
     val width: Int,
@@ -58,6 +63,20 @@ private class ShaderProgram(val id: Int) {
     val uCinemaBarXLoc = GLES30.glGetUniformLocation(id, "uCinemaBarX")
     val uCinemaBarYLoc = GLES30.glGetUniformLocation(id, "uCinemaBarY")
     val uBypassGradingLoc = GLES30.glGetUniformLocation(id, "uBypassGrading")
+}
+
+private class TransitionShaderProgram(val id: Int) {
+    val uTextureLoc = GLES30.glGetUniformLocation(id, "uTexture")
+    val uScaleLoc = GLES30.glGetUniformLocation(id, "uScale")
+    val uAlphaLoc = GLES30.glGetUniformLocation(id, "uAlpha")
+    val uBlurLoc = GLES30.glGetUniformLocation(id, "uBlur")
+}
+
+private enum class LensTransitionPhase {
+    IDLE,
+    WAITING_NEW_LENS,
+    CROSSFADING,
+    HANDOFF_CROSSFADE
 }
 
 class GlCameraRenderer(
@@ -115,8 +134,31 @@ class GlCameraRenderer(
     private var hasSecondaryFrame = false
 
     private var previewProgram: ShaderProgram? = null
+    private var transitionProgram: TransitionShaderProgram? = null
     private var encoder10BitProgram: ShaderProgram? = null
     private var activeEncoderProgram: ShaderProgram? = null
+
+    private var transitionFboId = 0
+    private var transitionTexId = 0
+    private var transitionTexW = 0
+    private var transitionTexH = 0
+    private var hasRenderedFirstFrame = false
+    private var hasValidTransitionSnapshot = false
+    private var handoffCaptureActive = false
+    private var transitionPhase = LensTransitionPhase.IDLE
+    private var transSnapshotZoom = 1f
+    private var transToZoom = 1f
+    private var transStartScale = 1f
+    private var transCurrentOldScale = 1f
+    private var transCurrentLiveScale = 1f
+    private var transZoomingIn = true
+    private var transStartMs = 0L
+    private var transSessionReadyMs = 0L
+    private var transCrossfadeStartMs = 0L
+    private var transHandoffDurationMs = 110L
+    private var transAwaitingNewSession = false
+    private var transNewLensFramesSeen = 0
+    private val transitionTickRunnable = Runnable { onTransitionTick() }
 
     private var vertexBuffer: FloatBuffer? = null
     private var texCoordBuffer: FloatBuffer? = null
@@ -221,6 +263,89 @@ class GlCameraRenderer(
         bypassPreviewGrading = isXiaomiLog && !enableMonitorLut
     }
 
+    fun beginLensTransition(fromZoom: Float, toZoom: Float) {
+        val safeFrom = fromZoom.coerceAtLeast(0.1f)
+        val safeTo = toZoom.coerceAtLeast(0.1f)
+        glHandler.post {
+            if (isReleased || isRecording || dualViewLayout != DualViewLayout.OFF) return@post
+            if (previewEglSurface == EGL14.EGL_NO_SURFACE || previewProgram == null || transitionProgram == null) return@post
+            if (!hasRenderedFirstFrame) return@post
+            if (!EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)) return@post
+
+            val now = SystemClock.uptimeMillis()
+            val bakeCinemaBars = cinemaFrameMode == CinemaFrameMode.CINEMA_BARS
+            when (transitionPhase) {
+                LensTransitionPhase.IDLE, LensTransitionPhase.HANDOFF_CROSSFADE -> {
+                    if (captureSceneToTransitionFbo(bakeCinemaBars, previewZoomScale = 1f)) {
+                        transSnapshotZoom = safeFrom
+                        transStartScale = 1f
+                        transCurrentOldScale = 1f
+                        hasValidTransitionSnapshot = true
+                    } else {
+                        return@post
+                    }
+                }
+                LensTransitionPhase.CROSSFADING -> {
+                    val liveZoom = (transToZoom * transCurrentLiveScale).coerceAtLeast(0.1f)
+                    if (captureSceneToTransitionFbo(bakeCinemaBars, previewZoomScale = transCurrentLiveScale)) {
+                        transSnapshotZoom = liveZoom
+                        transStartScale = 1f
+                        transCurrentOldScale = 1f
+                        hasValidTransitionSnapshot = true
+                    }
+                }
+                LensTransitionPhase.WAITING_NEW_LENS -> {
+                    if (!hasValidTransitionSnapshot) return@post
+                    transStartScale = transCurrentOldScale
+                }
+            }
+
+            transToZoom = safeTo
+            transZoomingIn = safeTo > transSnapshotZoom
+            transStartMs = now
+            transCrossfadeStartMs = 0L
+            transCurrentLiveScale = 1f
+            transAwaitingNewSession = true
+            transNewLensFramesSeen = 0
+            transitionPhase = LensTransitionPhase.WAITING_NEW_LENS
+            scheduleTransitionTick()
+            renderTransitionFrame()
+        }
+    }
+
+    fun notifyLensSessionReady() {
+        glHandler.post {
+            if (transitionPhase == LensTransitionPhase.WAITING_NEW_LENS) {
+                transAwaitingNewSession = false
+                transSessionReadyMs = SystemClock.uptimeMillis()
+                transNewLensFramesSeen = 0
+            }
+        }
+    }
+
+    fun cancelLensTransition() {
+        glHandler.post {
+            finishTransition()
+        }
+    }
+
+    fun setHandoffCaptureActive(active: Boolean) {
+        glHandler.post {
+            handoffCaptureActive = active
+        }
+    }
+
+    fun triggerHandoffCrossfade(durationMs: Long = 110L) {
+        glHandler.post {
+            if (isReleased || isRecording || dualViewLayout != DualViewLayout.OFF) return@post
+            if (transitionPhase != LensTransitionPhase.IDLE || !hasValidTransitionSnapshot) return@post
+            transCrossfadeStartMs = SystemClock.uptimeMillis()
+            transHandoffDurationMs = durationMs.coerceIn(60L, 180L)
+            transitionPhase = LensTransitionPhase.HANDOFF_CROSSFADE
+            scheduleTransitionTick()
+        }
+    }
+
     fun requestSecondarySurfaceTexture(onReady: (SurfaceTexture) -> Unit) {
         glHandler.post {
             val st = secondarySurfaceTexture
@@ -321,6 +446,7 @@ class GlCameraRenderer(
             if (eglDisplay == EGL14.EGL_NO_DISPLAY) {
                 initEgl()
                 previewProgram = createShaderProgram()
+                transitionProgram = createTransitionShaderProgram()
                 initQuadBuffers()
                 initCameraTexture()
             }
@@ -492,8 +618,12 @@ class GlCameraRenderer(
                 GLES30.glDeleteFramebuffers(1, intArrayOf(saliencyFboId), 0)
                 saliencyFboId = 0
             }
+            finishTransition()
+            destroyTransitionFbo()
             previewProgram?.let { GLES30.glDeleteProgram(it.id) }
             previewProgram = null
+            transitionProgram?.let { GLES30.glDeleteProgram(it.id) }
+            transitionProgram = null
             if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
                 if (eglContext10Bit != EGL14.EGL_NO_CONTEXT) {
                     EGL14.eglDestroyContext(eglDisplay, eglContext10Bit)
@@ -694,6 +824,20 @@ class GlCameraRenderer(
         if (!EGL14.eglMakeCurrent(eglDisplay, baseSurface, baseSurface, eglContext)) {
             return
         }
+
+        val bakeCinemaBars = cinemaFrameMode == CinemaFrameMode.CINEMA_BARS
+        if (handoffCaptureActive &&
+            transitionPhase == LensTransitionPhase.IDLE &&
+            hasRenderedFirstFrame &&
+            !isRecording &&
+            dualViewLayout == DualViewLayout.OFF &&
+            previewEglSurface != EGL14.EGL_NO_SURFACE
+        ) {
+            if (captureSceneToTransitionFbo(bakeCinemaBars, previewZoomScale = 1f)) {
+                hasValidTransitionSnapshot = true
+            }
+        }
+
         try {
             st.updateTexImage()
             st.getTransformMatrix(stMatrix)
@@ -701,6 +845,7 @@ class GlCameraRenderer(
             Log.w(TAG, "updateTexImage failed", e)
             return
         }
+        hasRenderedFirstFrame = true
 
         if (dualViewLayout != DualViewLayout.OFF && secondaryFrameAvailable) {
             runCatching {
@@ -712,21 +857,40 @@ class GlCameraRenderer(
         }
 
         val timestampNs = st.timestamp
-        val bakeCinemaBars = cinemaFrameMode == CinemaFrameMode.CINEMA_BARS
 
         if (previewEglSurface != EGL14.EGL_NO_SURFACE) {
             previewProgram?.let { prog ->
-                drawScene(
-                    prog = prog,
-                    targetWidth = previewWidth,
-                    targetHeight = previewHeight,
-                    rotationDeg = 0f,
-                    flipY = false,
-                    applyCinemaBars = bakeCinemaBars,
-                    isPreviewSurface = true,
-                    bypassGrading = bypassPreviewGrading
-                )
-                EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
+                when (transitionPhase) {
+                    LensTransitionPhase.WAITING_NEW_LENS -> {
+                        if (!transAwaitingNewSession) {
+                            transNewLensFramesSeen++
+                            val now = SystemClock.uptimeMillis()
+                            if (transNewLensFramesSeen >= 2 || (transNewLensFramesSeen >= 1 && now - transSessionReadyMs >= 40L)) {
+                                transitionPhase = LensTransitionPhase.CROSSFADING
+                                transCrossfadeStartMs = now
+                                renderTransitionFrame()
+                                scheduleTransitionTick()
+                            }
+                        }
+                    }
+                    LensTransitionPhase.CROSSFADING, LensTransitionPhase.HANDOFF_CROSSFADE -> {
+                        renderTransitionFrame()
+                        scheduleTransitionTick()
+                    }
+                    LensTransitionPhase.IDLE -> {
+                        drawScene(
+                            prog = prog,
+                            targetWidth = previewWidth,
+                            targetHeight = previewHeight,
+                            rotationDeg = 0f,
+                            flipY = false,
+                            applyCinemaBars = bakeCinemaBars,
+                            isPreviewSurface = true,
+                            bypassGrading = bypassPreviewGrading
+                        )
+                        EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
+                    }
+                }
 
                 val salCb = onSaliencyFrame
                 val lumaCb = onLumaSample
@@ -921,7 +1085,8 @@ class GlCameraRenderer(
         flipY: Boolean,
         applyCinemaBars: Boolean,
         isPreviewSurface: Boolean,
-        bypassGrading: Boolean = false
+        bypassGrading: Boolean = false,
+        previewZoomScale: Float = 1f
     ) {
         GLES30.glViewport(0, 0, targetWidth, targetHeight)
         GLES30.glClearColor(0.04f, 0.04f, 0.045f, 1.0f)
@@ -958,7 +1123,8 @@ class GlCameraRenderer(
                 cornerRadius = 0f,
                 cinemaBarX = barX,
                 cinemaBarY = barY,
-                bypassGrading = bypassGrading
+                bypassGrading = bypassGrading,
+                zoomScale = if (isPreviewSurface) previewZoomScale else 1f
             )
             return
         }
@@ -1072,7 +1238,8 @@ class GlCameraRenderer(
         cornerRadius: Float,
         cinemaBarX: Float,
         cinemaBarY: Float,
-        bypassGrading: Boolean = false
+        bypassGrading: Boolean = false,
+        zoomScale: Float = 1f
     ) {
         GLES30.glViewport(vpX, vpY, vpW, vpH)
 
@@ -1096,6 +1263,7 @@ class GlCameraRenderer(
             scaleY = targetAspect / contentAspect
         }
 
+        val safeZoom = zoomScale.coerceAtLeast(1f)
         Matrix.setIdentityM(mvpMatrix, 0)
         if (flipY) {
             Matrix.scaleM(mvpMatrix, 0, 1f, -1f, 1f)
@@ -1103,7 +1271,7 @@ class GlCameraRenderer(
         if (normRot != 0f) {
             Matrix.rotateM(mvpMatrix, 0, normRot, 0f, 0f, 1f)
         }
-        Matrix.scaleM(mvpMatrix, 0, scaleX, scaleY, 1f)
+        Matrix.scaleM(mvpMatrix, 0, scaleX * safeZoom, scaleY * safeZoom, 1f)
 
         val look = activeLook
         val style = activeStyle
@@ -1189,7 +1357,307 @@ class GlCameraRenderer(
         return shader
     }
 
+    private fun createTransitionShaderProgram(): TransitionShaderProgram {
+        val vs = compileShader(GLES30.GL_VERTEX_SHADER, TRANSITION_VERTEX_SHADER)
+        val fs = compileShader(GLES30.GL_FRAGMENT_SHADER, TRANSITION_FRAGMENT_SHADER)
+        val progId = GLES30.glCreateProgram()
+        GLES30.glAttachShader(progId, vs)
+        GLES30.glAttachShader(progId, fs)
+        GLES30.glLinkProgram(progId)
+        GLES30.glDeleteShader(vs)
+        GLES30.glDeleteShader(fs)
+        return TransitionShaderProgram(progId)
+    }
+
+    private fun ensureTransitionFbo(width: Int, height: Int): Boolean {
+        val w = width.coerceAtLeast(1)
+        val h = height.coerceAtLeast(1)
+        if (transitionFboId != 0 && transitionTexId != 0 && transitionTexW == w && transitionTexH == h) {
+            return true
+        }
+        destroyTransitionFbo()
+        val fbos = IntArray(1)
+        val texs = IntArray(1)
+        GLES30.glGenFramebuffers(1, fbos, 0)
+        GLES30.glGenTextures(1, texs, 0)
+        if (fbos[0] == 0 || texs[0] == 0) {
+            return false
+        }
+        transitionFboId = fbos[0]
+        transitionTexId = texs[0]
+        transitionTexW = w
+        transitionTexH = h
+
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, transitionTexId)
+        GLES30.glTexImage2D(
+            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8,
+            w, h, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null
+        )
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, transitionFboId)
+        GLES30.glFramebufferTexture2D(
+            GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
+            GLES30.GL_TEXTURE_2D, transitionTexId, 0
+        )
+        val status = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        if (status != GLES30.GL_FRAMEBUFFER_COMPLETE) {
+            destroyTransitionFbo()
+            return false
+        }
+        return true
+    }
+
+    private fun destroyTransitionFbo() {
+        if (transitionTexId != 0) {
+            GLES30.glDeleteTextures(1, intArrayOf(transitionTexId), 0)
+            transitionTexId = 0
+        }
+        if (transitionFboId != 0) {
+            GLES30.glDeleteFramebuffers(1, intArrayOf(transitionFboId), 0)
+            transitionFboId = 0
+        }
+        transitionTexW = 0
+        transitionTexH = 0
+        hasValidTransitionSnapshot = false
+    }
+
+    private fun captureSceneToTransitionFbo(bakeCinemaBars: Boolean, previewZoomScale: Float): Boolean {
+        val prog = previewProgram ?: return false
+        if (!ensureTransitionFbo(previewWidth, previewHeight)) return false
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, transitionFboId)
+        try {
+            drawScene(
+                prog = prog,
+                targetWidth = transitionTexW,
+                targetHeight = transitionTexH,
+                rotationDeg = 0f,
+                flipY = false,
+                applyCinemaBars = bakeCinemaBars,
+                isPreviewSurface = true,
+                bypassGrading = bypassPreviewGrading,
+                previewZoomScale = previewZoomScale
+            )
+        } finally {
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        }
+        return true
+    }
+
+    private fun scheduleTransitionTick() {
+        glHandler.removeCallbacks(transitionTickRunnable)
+        if (transitionPhase != LensTransitionPhase.IDLE && !isReleased) {
+            glHandler.postDelayed(transitionTickRunnable, 10L)
+        }
+    }
+
+    private fun finishTransition() {
+        glHandler.removeCallbacks(transitionTickRunnable)
+        transitionPhase = LensTransitionPhase.IDLE
+        transAwaitingNewSession = false
+        transNewLensFramesSeen = 0
+        transCurrentOldScale = 1f
+        transCurrentLiveScale = 1f
+    }
+
+    private fun onTransitionTick() {
+        if (isReleased || transitionPhase == LensTransitionPhase.IDLE) return
+        if (previewEglSurface == EGL14.EGL_NO_SURFACE) {
+            finishTransition()
+            return
+        }
+        if (!EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)) {
+            finishTransition()
+            return
+        }
+        renderTransitionFrame()
+        if (transitionPhase != LensTransitionPhase.IDLE) {
+            scheduleTransitionTick()
+        }
+    }
+
+    private fun renderTransitionFrame() {
+        val prog = previewProgram ?: return
+        val tProg = transitionProgram ?: return
+        if (previewEglSurface == EGL14.EGL_NO_SURFACE || !hasValidTransitionSnapshot || transitionTexId == 0) {
+            finishTransition()
+            return
+        }
+
+        val now = SystemClock.uptimeMillis()
+        val bakeCinemaBars = cinemaFrameMode == CinemaFrameMode.CINEMA_BARS
+
+        when (transitionPhase) {
+            LensTransitionPhase.WAITING_NEW_LENS -> {
+                val elapsed = now - transStartMs
+                if (elapsed > 1200L) {
+                    finishTransition()
+                    return
+                }
+                val (oldScale, blur) = if (transZoomingIn) {
+                    val targetRatio = (transToZoom / transSnapshotZoom).coerceIn(1f, 8f)
+                    val logSpan = ln(targetRatio).coerceAtLeast(0.01f)
+                    val zoomDurMs = (260f + logSpan * 75f).coerceIn(260f, 380f)
+                    val u = (elapsed / zoomDurMs).coerceIn(0f, 1f)
+                    val inv = 1f - u
+                    val eased = 1f - inv * inv * inv
+                    val s = exp(ln(transStartScale.coerceAtLeast(1f)) + (ln(targetRatio) - ln(transStartScale.coerceAtLeast(1f))) * eased)
+                    val b = (sin(u * PI).toFloat() * 0.0042f).coerceIn(0f, 0.005f)
+                    s to b
+                } else {
+                    val u = (elapsed / 160f).coerceIn(0f, 1f)
+                    1f to (u * 0.0038f)
+                }
+                transCurrentOldScale = oldScale
+                transCurrentLiveScale = 1f
+                GLES30.glViewport(0, 0, previewWidth, previewHeight)
+                GLES30.glClearColor(0.04f, 0.04f, 0.045f, 1.0f)
+                GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+                drawTransitionOverlay(tProg, scale = oldScale, alpha = 1f, blur = blur, blend = false)
+                EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
+            }
+
+            LensTransitionPhase.CROSSFADING -> {
+                val cfElapsed = (now - transCrossfadeStartMs).coerceAtLeast(0L)
+                if (transZoomingIn) {
+                    val cfDurationMs = 150f
+                    val cfU = (cfElapsed / cfDurationMs).coerceIn(0f, 1f)
+                    val cfSmooth = cfU * cfU * (3f - 2f * cfU)
+                    val targetRatio = (transToZoom / transSnapshotZoom).coerceIn(1f, 8f)
+                    val logSpan = ln(targetRatio).coerceAtLeast(0.01f)
+                    val zoomDurMs = (260f + logSpan * 75f).coerceIn(260f, 380f)
+                    val totalU = ((now - transStartMs) / zoomDurMs).coerceIn(0f, 1f)
+                    val inv = 1f - totalU
+                    val eased = 1f - inv * inv * inv
+                    val oldScale = exp(ln(transStartScale.coerceAtLeast(1f)) + (ln(targetRatio) - ln(transStartScale.coerceAtLeast(1f))) * eased)
+                    val blur = (1f - cfSmooth) * 0.0025f
+                    transCurrentOldScale = oldScale
+                    transCurrentLiveScale = 1f
+
+                    drawScene(
+                        prog = prog,
+                        targetWidth = previewWidth,
+                        targetHeight = previewHeight,
+                        rotationDeg = 0f,
+                        flipY = false,
+                        applyCinemaBars = bakeCinemaBars,
+                        isPreviewSurface = true,
+                        bypassGrading = bypassPreviewGrading,
+                        previewZoomScale = 1f
+                    )
+                    val overlayAlpha = (1f - cfSmooth).coerceIn(0f, 1f)
+                    if (overlayAlpha > 0.005f) {
+                        drawTransitionOverlay(tProg, scale = oldScale, alpha = overlayAlpha, blur = blur, blend = true)
+                    }
+                    EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
+                    if (cfU >= 1f) {
+                        finishTransition()
+                    }
+                } else {
+                    val invRatio = (transSnapshotZoom / transToZoom).coerceIn(1f, 8f)
+                    val logSpan = ln(invRatio).coerceAtLeast(0.01f)
+                    val glideDurMs = (250f + logSpan * 75f).coerceIn(250f, 360f)
+                    val u = (cfElapsed / glideDurMs).coerceIn(0f, 1f)
+                    val smoothGlide = u * u * (3f - 2f * u)
+                    val liveScale = exp(ln(invRatio) * (1f - smoothGlide)).coerceAtLeast(1f)
+                    transCurrentLiveScale = liveScale
+
+                    val dissolveU = (cfElapsed / 85f).coerceIn(0f, 1f)
+                    val dissolveSmooth = dissolveU * dissolveU * (3f - 2f * dissolveU)
+                    val overlayAlpha = (1f - dissolveSmooth).coerceIn(0f, 1f)
+                    val blur = overlayAlpha * 0.0032f
+
+                    drawScene(
+                        prog = prog,
+                        targetWidth = previewWidth,
+                        targetHeight = previewHeight,
+                        rotationDeg = 0f,
+                        flipY = false,
+                        applyCinemaBars = bakeCinemaBars,
+                        isPreviewSurface = true,
+                        bypassGrading = bypassPreviewGrading,
+                        previewZoomScale = liveScale
+                    )
+                    if (overlayAlpha > 0.005f) {
+                        drawTransitionOverlay(tProg, scale = 1f, alpha = overlayAlpha, blur = blur, blend = true)
+                    }
+                    EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
+                    if (u >= 1f) {
+                        finishTransition()
+                    }
+                }
+            }
+
+            LensTransitionPhase.HANDOFF_CROSSFADE -> {
+                val cfElapsed = (now - transCrossfadeStartMs).coerceAtLeast(0L)
+                val u = (cfElapsed / transHandoffDurationMs.toFloat()).coerceIn(0f, 1f)
+                val smooth = u * u * (3f - 2f * u)
+                val overlayAlpha = (1f - smooth).coerceIn(0f, 1f)
+                drawScene(
+                    prog = prog,
+                    targetWidth = previewWidth,
+                    targetHeight = previewHeight,
+                    rotationDeg = 0f,
+                    flipY = false,
+                    applyCinemaBars = bakeCinemaBars,
+                    isPreviewSurface = true,
+                    bypassGrading = bypassPreviewGrading,
+                    previewZoomScale = 1f
+                )
+                if (overlayAlpha > 0.005f) {
+                    drawTransitionOverlay(tProg, scale = 1f, alpha = overlayAlpha, blur = overlayAlpha * 0.0018f, blend = true)
+                }
+                EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
+                if (u >= 1f) {
+                    finishTransition()
+                }
+            }
+
+            LensTransitionPhase.IDLE -> Unit
+        }
+    }
+
+    private fun drawTransitionOverlay(
+        prog: TransitionShaderProgram,
+        scale: Float,
+        alpha: Float,
+        blur: Float,
+        blend: Boolean
+    ) {
+        GLES30.glViewport(0, 0, previewWidth, previewHeight)
+        if (blend) {
+            GLES30.glEnable(GLES30.GL_BLEND)
+            GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+        }
+        GLES30.glUseProgram(prog.id)
+        GLES30.glUniform1f(prog.uScaleLoc, scale.coerceAtLeast(1f))
+        GLES30.glUniform1f(prog.uAlphaLoc, alpha.coerceIn(0f, 1f))
+        GLES30.glUniform1f(prog.uBlurLoc, blur.coerceAtLeast(0f))
+
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, transitionTexId)
+        GLES30.glUniform1i(prog.uTextureLoc, 0)
+
+        GLES30.glEnableVertexAttribArray(0)
+        GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 0, vertexBuffer)
+        GLES30.glEnableVertexAttribArray(1)
+        GLES30.glVertexAttribPointer(1, 2, GLES30.GL_FLOAT, false, 0, texCoordBuffer)
+
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+
+        GLES30.glDisableVertexAttribArray(0)
+        GLES30.glDisableVertexAttribArray(1)
+        if (blend) {
+            GLES30.glDisable(GLES30.GL_BLEND)
+        }
+    }
+
     private fun destroyPreviewSurface() {
+        finishTransition()
         if (previewEglSurface != EGL14.EGL_NO_SURFACE) {
             EGL14.eglMakeCurrent(eglDisplay, pbufferSurface, pbufferSurface, eglContext)
             EGL14.eglDestroySurface(eglDisplay, previewEglSurface)
@@ -1215,6 +1683,49 @@ class GlCameraRenderer(
         private const val EGL_RECORDABLE_ANDROID = 0x3142
         private const val EGL_GL_COLORSPACE_KHR = 0x309D
         private const val EGL_GL_COLORSPACE_BT2020_HLG_EXT = 0x3540
+
+        private const val TRANSITION_VERTEX_SHADER = """#version 300 es
+layout(location = 0) in vec2 aPosition;
+layout(location = 1) in vec2 aTexCoord;
+
+out vec2 vTexCoord;
+
+void main() {
+    gl_Position = vec4(aPosition, 0.0, 1.0);
+    vTexCoord = aTexCoord;
+}
+"""
+
+        private const val TRANSITION_FRAGMENT_SHADER = """#version 300 es
+precision mediump float;
+
+in vec2 vTexCoord;
+
+uniform sampler2D uTexture;
+uniform float uScale;
+uniform float uAlpha;
+uniform float uBlur;
+
+out vec4 fragColor;
+
+void main() {
+    vec2 uv = (vTexCoord - vec2(0.5)) / max(uScale, 0.01) + vec2(0.5);
+    vec3 col = texture(uTexture, uv).rgb;
+    if (uBlur > 0.0004) {
+        vec2 o = vec2(uBlur);
+        vec3 s1 = texture(uTexture, uv + vec2(o.x, 0.0)).rgb;
+        vec3 s2 = texture(uTexture, uv - vec2(o.x, 0.0)).rgb;
+        vec3 s3 = texture(uTexture, uv + vec2(0.0, o.y)).rgb;
+        vec3 s4 = texture(uTexture, uv - vec2(0.0, o.y)).rgb;
+        vec3 s5 = texture(uTexture, uv + vec2(o.x, o.y) * 0.707).rgb;
+        vec3 s6 = texture(uTexture, uv + vec2(-o.x, o.y) * 0.707).rgb;
+        vec3 s7 = texture(uTexture, uv + vec2(o.x, -o.y) * 0.707).rgb;
+        vec3 s8 = texture(uTexture, uv + vec2(-o.x, -o.y) * 0.707).rgb;
+        col = col * 0.24 + (s1 + s2 + s3 + s4) * 0.12 + (s5 + s6 + s7 + s8) * 0.07;
+    }
+    fragColor = vec4(col, uAlpha);
+}
+"""
 
         private const val VERTEX_SHADER = """#version 300 es
 layout(location = 0) in vec2 aPosition;
