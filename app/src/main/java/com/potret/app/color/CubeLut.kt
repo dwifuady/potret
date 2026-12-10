@@ -21,48 +21,48 @@ data class CubeLut(
     val filePath: String
 ) {
     fun sample(rIn: Float, gIn: Float, bIn: Float): FloatArray {
-        val maxIdx = (size - 1).toFloat()
+        val out = FloatArray(3)
+        sampleInto(rIn, gIn, bIn, out)
+        return out
+    }
+
+    fun sampleInto(rIn: Float, gIn: Float, bIn: Float, out: FloatArray) {
+        val s = size
+        val maxIdx = (s - 1).toFloat()
         val r = rIn.coerceIn(0f, 1f) * maxIdx
         val g = gIn.coerceIn(0f, 1f) * maxIdx
         val b = bIn.coerceIn(0f, 1f) * maxIdx
 
-        val r0 = floor(r).toInt().coerceIn(0, size - 1)
-        val g0 = floor(g).toInt().coerceIn(0, size - 1)
-        val b0 = floor(b).toInt().coerceIn(0, size - 1)
-        val r1 = min(r0 + 1, size - 1)
-        val g1 = min(g0 + 1, size - 1)
-        val b1 = min(b0 + 1, size - 1)
+        val r0 = r.toInt().coerceIn(0, s - 1)
+        val g0 = g.toInt().coerceIn(0, s - 1)
+        val b0 = b.toInt().coerceIn(0, s - 1)
+        val r1 = min(r0 + 1, s - 1)
+        val g1 = min(g0 + 1, s - 1)
+        val b1 = min(b0 + 1, s - 1)
 
         val dr = r - r0
         val dg = g - g0
         val db = b - b0
 
-        val out = FloatArray(3)
+        val d = data
+        val i000 = ((b0 * s + g0) * s + r0) * 3
+        val i100 = ((b0 * s + g0) * s + r1) * 3
+        val i010 = ((b0 * s + g1) * s + r0) * 3
+        val i110 = ((b0 * s + g1) * s + r1) * 3
+        val i001 = ((b1 * s + g0) * s + r0) * 3
+        val i101 = ((b1 * s + g0) * s + r1) * 3
+        val i011 = ((b1 * s + g1) * s + r0) * 3
+        val i111 = ((b1 * s + g1) * s + r1) * 3
+
         for (c in 0..2) {
-            val c000 = at(r0, g0, b0, c)
-            val c100 = at(r1, g0, b0, c)
-            val c010 = at(r0, g1, b0, c)
-            val c110 = at(r1, g1, b0, c)
-            val c001 = at(r0, g0, b1, c)
-            val c101 = at(r1, g0, b1, c)
-            val c011 = at(r0, g1, b1, c)
-            val c111 = at(r1, g1, b1, c)
-
-            val c00 = c000 + (c100 - c000) * dr
-            val c10 = c010 + (c110 - c010) * dr
-            val c01 = c001 + (c101 - c001) * dr
-            val c11 = c011 + (c111 - c011) * dr
-
+            val c00 = d[i000 + c] + (d[i100 + c] - d[i000 + c]) * dr
+            val c10 = d[i010 + c] + (d[i110 + c] - d[i010 + c]) * dr
+            val c01 = d[i001 + c] + (d[i101 + c] - d[i001 + c]) * dr
+            val c11 = d[i011 + c] + (d[i111 + c] - d[i011 + c]) * dr
             val c0 = c00 + (c10 - c00) * dg
             val c1 = c01 + (c11 - c01) * dg
-
             out[c] = (c0 + (c1 - c0) * db).coerceIn(0f, 1f)
         }
-        return out
-    }
-
-    private fun at(r: Int, g: Int, b: Int, c: Int): Float {
-        return data[((b * size + g) * size + r) * 3 + c]
     }
 }
 

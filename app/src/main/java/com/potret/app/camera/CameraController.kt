@@ -2264,7 +2264,11 @@ class CameraController(
                 ExifInterface.ORIENTATION_NORMAL
             )
 
-            var bitmap = BitmapFactory.decodeByteArray(rawJpeg, 0, rawJpeg.size) ?: return
+            val decodeOpts = BitmapFactory.Options().apply {
+                inMutable = true
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            var bitmap = BitmapFactory.decodeByteArray(rawJpeg, 0, rawJpeg.size, decodeOpts) ?: return
             bitmap = applyExifTransform(bitmap, orientation, mirrorHorizontal = isFront)
             var graded = PhotoColorGrader.applyLook(bitmap, look, style, customLut, lutStrength)
             if (graded !== bitmap) {

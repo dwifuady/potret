@@ -1,10 +1,10 @@
 package com.potret.app.color
 
 import android.graphics.Bitmap
+import com.potret.app.util.PotretWorkerPool
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
-import kotlin.math.sqrt
 
 data class StyleAdjustment(
     val tone: Float = 0f,
@@ -145,7 +145,11 @@ object PhotoColorGrader {
 
         val width = source.width
         val height = source.height
-        val out = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val out = if (source.isMutable && source.config == Bitmap.Config.ARGB_8888) {
+            source
+        } else {
+            Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        }
         val pixels = IntArray(width * height)
         source.getPixels(pixels, 0, width, 0, 0, width, height)
 
@@ -172,73 +176,85 @@ object PhotoColorGrader {
             curveLut[i] = v.coerceIn(0f, 1f)
         }
 
+        val shWLut = FloatArray(256) { i -> (1f - i / 255f).pow(1.6f) }
+        val hiWLut = FloatArray(256) { i -> (i / 255f).pow(1.6f) }
+
         val invW = 1f / max(1, width - 1)
         val invH = 1f / max(1, height - 1)
         val hasVig = look.vignette > 0.001f
+        val vigMul = 2.1f * look.vignette
+        val styleContrast = 1f + style.tone * 0.25f
+        val styleWarmR = style.warmth * 0.08f
+        val styleWarmB = style.warmth * 0.07f
+        val effWarmB = effWarmth * 0.85f
+        val tint = look.tint
+        val isMono = look.monochrome
+        val shR = look.shadowTintR; val shG = look.shadowTintG; val shB = look.shadowTintB
+        val hiR = look.highTintR; val hiG = look.highTintG; val hiB = look.highTintB
 
-        var idx = 0
-        for (y in 0 until height) {
-            val dy = (y * invH) - 0.5f
-            val dy2 = dy * dy
-            for (x in 0 until width) {
-                val px = pixels[idx]
-                var r: Float
-                var g: Float
-                var b: Float
+        PotretWorkerPool.parallelRange(height, minChunk = 32) { yStart, yEnd ->
+            val lutScratch = FloatArray(3)
+            for (y in yStart until yEnd) {
+                val dy = (y * invH) - 0.5f
+                val dy2 = dy * dy
+                var idx = y * width
+                for (x in 0 until width) {
+                    val px = pixels[idx]
+                    var r: Float
+                    var g: Float
+                    var b: Float
 
-                if (customLut != null) {
-                    val sr = ((px shr 16) and 0xFF) / 255f
-                    val sg = ((px shr 8) and 0xFF) / 255f
-                    val sb = (px and 0xFF) / 255f
-                    val mapped = customLut.sample(sr, sg, sb)
-                    r = sr + (mapped[0] - sr) * lutStrength
-                    g = sg + (mapped[1] - sg) * lutStrength
-                    b = sb + (mapped[2] - sb) * lutStrength
-                    r = ((r - 0.5f) * (1f + style.tone * 0.25f) + 0.5f + style.warmth * 0.08f).coerceIn(0f, 1f)
-                    g = ((g - 0.5f) * (1f + style.tone * 0.25f) + 0.5f).coerceIn(0f, 1f)
-                    b = ((b - 0.5f) * (1f + style.tone * 0.25f) + 0.5f - style.warmth * 0.07f).coerceIn(0f, 1f)
-                } else {
-                    r = curveLut[(px shr 16) and 0xFF]
-                    g = curveLut[(px shr 8) and 0xFF]
-                    b = curveLut[px and 0xFF]
-
-                    r += effWarmth
-                    b -= effWarmth * 0.85f
-                    g += look.tint
-
-                    val luma = if (look.monochrome) {
-                        (0.36f * r + 0.54f * g + 0.10f * b).coerceIn(0f, 1f)
+                    if (customLut != null) {
+                        val sr = ((px shr 16) and 0xFF) * (1f / 255f)
+                        val sg = ((px shr 8) and 0xFF) * (1f / 255f)
+                        val sb = (px and 0xFF) * (1f / 255f)
+                        customLut.sampleInto(sr, sg, sb, lutScratch)
+                        r = sr + (lutScratch[0] - sr) * lutStrength
+                        g = sg + (lutScratch[1] - sg) * lutStrength
+                        b = sb + (lutScratch[2] - sb) * lutStrength
+                        r = ((r - 0.5f) * styleContrast + 0.5f + styleWarmR).coerceIn(0f, 1f)
+                        g = ((g - 0.5f) * styleContrast + 0.5f).coerceIn(0f, 1f)
+                        b = ((b - 0.5f) * styleContrast + 0.5f - styleWarmB).coerceIn(0f, 1f)
                     } else {
-                        (0.2126f * r + 0.7152f * g + 0.0722f * b).coerceIn(0f, 1f)
+                        r = curveLut[(px shr 16) and 0xFF] + effWarmth
+                        g = curveLut[(px shr 8) and 0xFF] + tint
+                        b = curveLut[px and 0xFF] - effWarmB
+
+                        val luma = if (isMono) {
+                            (0.36f * r + 0.54f * g + 0.10f * b).coerceIn(0f, 1f)
+                        } else {
+                            (0.2126f * r + 0.7152f * g + 0.0722f * b).coerceIn(0f, 1f)
+                        }
+
+                        if (isMono) {
+                            r = luma; g = luma; b = luma
+                        } else {
+                            r = luma + (r - luma) * effSat
+                            g = luma + (g - luma) * effSat
+                            b = luma + (b - luma) * effSat
+                        }
+
+                        val lIdx = (luma * 255f + 0.5f).toInt().coerceIn(0, 255)
+                        val shW = shWLut[lIdx]
+                        val hiW = hiWLut[lIdx]
+                        r += shR * shW + hiR * hiW
+                        g += shG * shW + hiG * hiW
+                        b += shB * shW + hiB * hiW
+
+                        if (hasVig) {
+                            val dx = (x * invW) - 0.5f
+                            val dist2 = dx * dx + dy2
+                            val vig = (1f - dist2 * vigMul).coerceIn(0.45f, 1f)
+                            r *= vig; g *= vig; b *= vig
+                        }
                     }
 
-                    if (look.monochrome) {
-                        r = luma; g = luma; b = luma
-                    } else {
-                        r = luma + (r - luma) * effSat
-                        g = luma + (g - luma) * effSat
-                        b = luma + (b - luma) * effSat
-                    }
-
-                    val shW = (1f - luma).pow(1.6f)
-                    val hiW = luma.pow(1.6f)
-                    r += look.shadowTintR * shW + look.highTintR * hiW
-                    g += look.shadowTintG * shW + look.highTintG * hiW
-                    b += look.shadowTintB * shW + look.highTintB * hiW
-
-                    if (hasVig) {
-                        val dx = (x * invW) - 0.5f
-                        val dist = sqrt(dx * dx + dy2)
-                        val vig = (1f - (dist * dist * 2.1f * look.vignette)).coerceIn(0.45f, 1f)
-                        r *= vig; g *= vig; b *= vig
-                    }
+                    val ir = (min(1f, max(0f, r)) * 255f + 0.5f).toInt()
+                    val ig = (min(1f, max(0f, g)) * 255f + 0.5f).toInt()
+                    val ib = (min(1f, max(0f, b)) * 255f + 0.5f).toInt()
+                    pixels[idx] = (0xFF shl 24) or (ir shl 16) or (ig shl 8) or ib
+                    idx++
                 }
-
-                val ir = (min(1f, max(0f, r)) * 255f + 0.5f).toInt()
-                val ig = (min(1f, max(0f, g)) * 255f + 0.5f).toInt()
-                val ib = (min(1f, max(0f, b)) * 255f + 0.5f).toInt()
-                pixels[idx] = (0xFF shl 24) or (ir shl 16) or (ig shl 8) or ib
-                idx++
             }
         }
 

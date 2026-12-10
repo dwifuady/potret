@@ -7,6 +7,7 @@ import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.MediaStore
+import android.util.LruCache
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -35,14 +36,20 @@ import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -56,8 +63,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.exifinterface.media.ExifInterface
+import com.potret.app.share.SocialExporter
+import com.potret.app.share.SocialSharePreset
 import com.potret.app.ui.theme.PotretColors
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -73,6 +83,10 @@ data class RecentMediaItem(
 )
 
 object RecentMediaLoader {
+
+    private val thumbCache = object : LruCache<String, Bitmap>(32 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount
+    }
 
     suspend fun loadRecentPotretMedia(context: Context, limit: Int = 40): List<RecentMediaItem> =
         withContext(Dispatchers.IO) {
@@ -145,7 +159,9 @@ object RecentMediaLoader {
 
     suspend fun loadThumbnail(context: Context, item: RecentMediaItem, maxEdge: Int = 1440): Bitmap? =
         withContext(Dispatchers.IO) {
-            runCatching {
+            val cacheKey = "${item.uri}_$maxEdge"
+            thumbCache.get(cacheKey)?.takeIf { !it.isRecycled }?.let { return@withContext it }
+            val decoded = runCatching {
                 if (item.isVideo) {
                     val retriever = MediaMetadataRetriever()
                     try {
@@ -168,15 +184,19 @@ object RecentMediaLoader {
                     }
                 }
             }.getOrNull()
+            if (decoded != null) {
+                thumbCache.put(cacheKey, decoded)
+            }
+            decoded
         }
 
     suspend fun readExifSummary(context: Context, item: RecentMediaItem): String =
         withContext(Dispatchers.IO) {
             if (item.isVideo) {
-                return@withContext if (item.displayName.contains("HLG10", ignoreCase = true)) {
-                    "VIDEO • 10-BIT HLG10"
-                } else {
-                    "VIDEO • HEVC"
+                return@withContext when {
+                    item.displayName.contains("LOG10", ignoreCase = true) -> "VIDEO • 10-BIT XIAOMI LOG"
+                    item.displayName.contains("HLG10", ignoreCase = true) -> "VIDEO • 10-BIT HLG10"
+                    else -> "VIDEO • HEVC"
                 }
             }
             runCatching {
@@ -204,6 +224,7 @@ object RecentMediaLoader {
         }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun GalleryOverlay(
     items: List<RecentMediaItem>,
@@ -211,8 +232,14 @@ fun GalleryOverlay(
     onOpenDepthStudio: (Uri) -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { items.size })
     val currentItem = items.getOrNull(pagerState.currentPage)
+
+    var showShareSheet by remember { mutableStateOf(false) }
+    var isExportingSocial by remember { mutableStateOf(false) }
+    var exportProgress by remember { mutableFloatStateOf(0f) }
+    var exportStatus by remember { mutableStateOf<String?>(null) }
 
     var exifSummary by remember { mutableStateOf("") }
     LaunchedEffect(currentItem?.uri) {
@@ -242,6 +269,7 @@ fun GalleryOverlay(
         } else {
             HorizontalPager(
                 state = pagerState,
+                beyondViewportPageCount = 1,
                 modifier = Modifier.fillMaxSize()
             ) { page ->
                 val item = items[page]
@@ -382,14 +410,18 @@ fun GalleryOverlay(
                         modifier = Modifier
                             .clip(RoundedCornerShape(20.dp))
                             .background(PotretColors.PillBg)
-                            .border(1.dp, PotretColors.PillBorder, RoundedCornerShape(20.dp))
-                            .clickable { shareMedia(context, currentItem) }
+                            .border(1.dp, PotretColors.FocusGold.copy(alpha = 0.55f), RoundedCornerShape(20.dp))
+                            .clickable {
+                                exportStatus = null
+                                exportProgress = 0f
+                                showShareSheet = true
+                            }
                             .padding(horizontal = 16.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Icon(Icons.Rounded.Share, contentDescription = null, tint = PotretColors.WarmWhite, modifier = Modifier.size(16.dp))
-                        Text("Share", color = PotretColors.WarmWhite, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        Icon(Icons.Rounded.Share, contentDescription = null, tint = PotretColors.FocusGold, modifier = Modifier.size(16.dp))
+                        Text("Social Share", color = PotretColors.WarmWhite, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                     }
 
                     if (!currentItem.isVideo) {
@@ -421,6 +453,138 @@ fun GalleryOverlay(
                         Icon(Icons.Rounded.OpenInNew, contentDescription = null, tint = PotretColors.WarmWhite, modifier = Modifier.size(16.dp))
                         Text("Gallery", color = PotretColors.WarmWhite, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                     }
+                }
+            }
+        }
+
+        if (showShareSheet && currentItem != null) {
+            val presets = remember(currentItem.isVideo) {
+                SocialSharePreset.entries.filter { it.isForVideo == currentItem.isVideo }
+            }
+            ModalBottomSheet(
+                onDismissRequest = { if (!isExportingSocial) showShareSheet = false },
+                sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+                containerColor = PotretColors.SurfaceDark,
+                contentColor = PotretColors.WarmWhite
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 8.dp)
+                        .navigationBarsPadding(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = if (currentItem.isVideo) "SOCIAL VIDEO EXPORT" else "SOCIAL PHOTO EXPORT",
+                        color = PotretColors.MutedText,
+                        fontSize = 11.sp,
+                        letterSpacing = 1.6.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "Pre-sized for Instagram, WhatsApp & TikTok while keeping your original untouched.",
+                        color = PotretColors.MutedText,
+                        fontSize = 12.sp
+                    )
+
+                    if (isExportingSocial) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        LinearProgressIndicator(
+                            progress = { exportProgress.coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth(),
+                            color = PotretColors.FocusGold,
+                            trackColor = Color(0xFF26262C)
+                        )
+                        Text(
+                            text = "${exportStatus ?: "Optimizing..."} ${(exportProgress * 100).toInt()}%",
+                            color = PotretColors.FocusGold,
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                    } else {
+                        presets.forEach { preset ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(PotretColors.Obsidian)
+                                    .border(1.dp, PotretColors.PillBorder, RoundedCornerShape(14.dp))
+                                    .clickable {
+                                        isExportingSocial = true
+                                        exportProgress = 0.05f
+                                        exportStatus = preset.title
+                                        scope.launch {
+                                            val result = SocialExporter.export(
+                                                context = context,
+                                                sourceUri = currentItem.uri,
+                                                displayName = currentItem.displayName,
+                                                preset = preset,
+                                                onProgress = { p -> exportProgress = p }
+                                            )
+                                            isExportingSocial = false
+                                            if (result.isSuccess) {
+                                                val exported = result.getOrThrow()
+                                                showShareSheet = false
+                                                SocialExporter.launchShareSheet(context, exported)
+                                            } else {
+                                                exportStatus = "Export failed: ${result.exceptionOrNull()?.message}"
+                                            }
+                                        }
+                                    }
+                                    .padding(horizontal = 14.dp, vertical = 12.dp)
+                            ) {
+                                Text(
+                                    text = preset.title,
+                                    color = PotretColors.WarmWhite,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = preset.subtitle,
+                                    color = PotretColors.MutedText,
+                                    fontSize = 11.sp
+                                )
+                            }
+                        }
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Color(0xFF1D1D22))
+                                .border(1.dp, PotretColors.PillBorder, RoundedCornerShape(14.dp))
+                                .clickable {
+                                    showShareSheet = false
+                                    shareMedia(context, currentItem)
+                                }
+                                .padding(horizontal = 14.dp, vertical = 12.dp)
+                        ) {
+                            Text(
+                                text = "Quick Standard Share",
+                                color = PotretColors.WarmWhite,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = "Send directly via Android share sheet without re-sizing",
+                                color = PotretColors.MutedText,
+                                fontSize = 11.sp
+                            )
+                        }
+
+                        val err = exportStatus
+                        if (!err.isNullOrBlank()) {
+                            Text(
+                                text = err,
+                                color = PotretColors.LeicaRed,
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
                 }
             }
         }

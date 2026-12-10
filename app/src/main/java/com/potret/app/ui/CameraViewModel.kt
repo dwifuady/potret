@@ -338,6 +338,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }
             loadMostRecentPhoto()
             updateSaliencySamplingFlag()
+            if (modelReady) {
+                viewModelScope.launch { depthEngine.prewarmIfReady() }
+            }
             checkForAppUpdates(manual = false)
         }
     }

@@ -1,8 +1,7 @@
 package com.potret.app.raw
 
 import android.util.Log
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.Executors
+import com.potret.app.util.PotretWorkerPool
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -68,120 +67,115 @@ object BurstRawMerger {
         val refPyrH = h / 4
         val refPyr = buildGreenPyramid4x(ref, refPyrW, refPyrH)
 
-        val cores = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
-        val pool = Executors.newFixedThreadPool(cores)
-
-        try {
-            for (aIdx in alts.indices) {
-                val alt = alts[aIdx]
-                val altPyr = buildGreenPyramid4x(alt, refPyrW, refPyrH)
-                val (gx, gy) = findGlobalShiftEven(refPyr, altPyr, refPyrW, refPyrH)
-                val dxArr = altDx[aIdx]
-                val dyArr = altDy[aIdx]
-                val alignLatch = CountDownLatch(cores)
-                for (t in 0 until cores) {
-                    val tyStart = (tilesY * t) / cores
-                    val tyEnd = (tilesY * (t + 1)) / cores
-                    pool.execute {
-                        try {
-                            for (ty in tyStart until tyEnd) {
-                                val y0 = ty * TILE_SIZE
-                                val y1 = min(h - 2, y0 + TILE_SIZE)
-                                for (tx in 0 until tilesX) {
-                                    val x0 = tx * TILE_SIZE
-                                    val x1 = min(w - 2, x0 + TILE_SIZE)
-                                    val (bdx, bdy) = refineTileShiftEven(
-                                        ref = ref,
-                                        alt = alt,
-                                        expScale = expScales[aIdx],
-                                        blackLevel = blackLevel,
-                                        x0 = x0,
-                                        y0 = y0,
-                                        x1 = x1,
-                                        y1 = y1,
-                                        initDx = gx,
-                                        initDy = gy
-                                    )
-                                    val tid = ty * tilesX + tx
-                                    dxArr[tid] = bdx
-                                    dyArr[tid] = bdy
-                                }
-                            }
-                        } finally {
-                            alignLatch.countDown()
-                        }
-                    }
-                }
-                alignLatch.await()
-            }
-
-            val outShorts = ShortArray(ref.rawShorts.size)
-            val readNoise = (whiteLevel * 0.0024f).coerceAtLeast(4.0f)
-            val readNoiseSq = readNoise * readNoise
-            val shotK = (whiteLevel / 1023f).coerceIn(1f, 16f) * 0.42f
-            val invThreshMul = 1f / 2.65f
-
-            val mergeLatch = CountDownLatch(cores)
-            for (t in 0 until cores) {
-                val rowStart = (h * t) / cores
-                val rowEnd = (h * (t + 1)) / cores
-                pool.execute {
-                    try {
-                        val refBuf = ref.rawShorts
-                        val refStride = ref.rowStrideShorts
-                        val altCount = alts.size
-                        for (y in rowStart until rowEnd) {
-                            val ty = min(tilesY - 1, y / TILE_SIZE)
-                            val refRowOff = y * refStride
-                            for (x in 0 until w) {
-                                val refIdxPx = refRowOff + x
-                                if (refIdxPx >= refBuf.size) continue
-                                val baseVal = (refBuf[refIdxPx].toInt() and 0xFFFF).toFloat()
-                                val sig = sqrt(readNoiseSq + shotK * max(0f, baseVal - blackLevel))
-                                val invSig = invThreshMul / sig.coerceAtLeast(2f)
-
-                                var sumW = 1.0f
-                                var sumV = baseVal
-                                val tx = min(tilesX - 1, x / TILE_SIZE)
-                                val tid = ty * tilesX + tx
-
-                                for (a in 0 until altCount) {
-                                    val sx = x + altDx[a][tid]
-                                    val sy = y + altDy[a][tid]
-                                    if (sx < 0 || sx >= w || sy < 0 || sy >= h) continue
-                                    val alt = alts[a]
-                                    val altIdxPx = sy * alt.rowStrideShorts + sx
-                                    if (altIdxPx < 0 || altIdxPx >= alt.rawShorts.size) continue
-                                    val rawAlt = (alt.rawShorts[altIdxPx].toInt() and 0xFFFF).toFloat()
-                                    val normAlt = blackLevel + (rawAlt - blackLevel) * expScales[a]
-                                    val u = abs(normAlt - baseVal) * invSig
-                                    val u2 = u * u
-                                    val weight = 1.0f / (1.0f + u2 * u2)
-                                    sumW += weight
-                                    sumV += normAlt * weight
-                                }
-
-                                val merged = (sumV / sumW).roundToInt().coerceIn(0, 65535)
-                                outShorts[refIdxPx] = merged.toShort()
-                            }
-                        }
-                    } finally {
-                        mergeLatch.countDown()
+        for (aIdx in alts.indices) {
+            val alt = alts[aIdx]
+            val altPyr = buildGreenPyramid4x(alt, refPyrW, refPyrH)
+            val (gx, gy) = findGlobalShiftEven(refPyr, altPyr, refPyrW, refPyrH)
+            val dxArr = altDx[aIdx]
+            val dyArr = altDy[aIdx]
+            val scale = expScales[aIdx]
+            PotretWorkerPool.parallelRange(tilesY, minChunk = 4) { tyStart, tyEnd ->
+                for (ty in tyStart until tyEnd) {
+                    val y0 = ty * TILE_SIZE
+                    val y1 = min(h - 2, y0 + TILE_SIZE)
+                    val rowBase = ty * tilesX
+                    for (tx in 0 until tilesX) {
+                        val x0 = tx * TILE_SIZE
+                        val x1 = min(w - 2, x0 + TILE_SIZE)
+                        val (bdx, bdy) = refineTileShiftEven(
+                            ref = ref,
+                            alt = alt,
+                            expScale = scale,
+                            blackLevel = blackLevel,
+                            x0 = x0,
+                            y0 = y0,
+                            x1 = x1,
+                            y1 = y1,
+                            initDx = gx,
+                            initDy = gy
+                        )
+                        val tid = rowBase + tx
+                        dxArr[tid] = bdx
+                        dyArr[tid] = bdy
                     }
                 }
             }
-            mergeLatch.await()
-
-            val dt = System.currentTimeMillis() - t0
-            Log.i(TAG, "Merged ${validFrames.size} RAW frames (ref=#$refIdx) in ${dt}ms")
-            return BurstMergeResult(
-                mergedShorts = outShorts,
-                referenceIndex = refIdx,
-                framesUsed = validFrames.size
-            )
-        } finally {
-            pool.shutdown()
         }
+
+        val outShorts = ShortArray(ref.rawShorts.size)
+        val readNoise = (whiteLevel * 0.0024f).coerceAtLeast(4.0f)
+        val readNoiseSq = readNoise * readNoise
+        val shotK = (whiteLevel / 1023f).coerceIn(1f, 16f) * 0.42f
+        val invThreshMul = 1f / 2.65f
+        val invSigmaLut = FloatArray(1024) { bin ->
+            val v = bin * 64f
+            val sig = sqrt(readNoiseSq + shotK * max(0f, v - blackLevel))
+            invThreshMul / sig.coerceAtLeast(2f)
+        }
+
+        val refBuf = ref.rawShorts
+        val refStride = ref.rowStrideShorts
+        val altCount = alts.size
+        val altBufs = Array(altCount) { alts[it].rawShorts }
+        val altStrides = IntArray(altCount) { alts[it].rowStrideShorts }
+
+        PotretWorkerPool.parallelRange(tilesY, minChunk = 2) { tyStart, tyEnd ->
+            val tileDx = IntArray(altCount)
+            val tileDy = IntArray(altCount)
+            for (ty in tyStart until tyEnd) {
+                val y0 = ty * TILE_SIZE
+                val y1 = min(h, y0 + TILE_SIZE)
+                val tileRowOff = ty * tilesX
+                for (tx in 0 until tilesX) {
+                    val x0 = tx * TILE_SIZE
+                    val x1 = min(w, x0 + TILE_SIZE)
+                    val tid = tileRowOff + tx
+                    for (a in 0 until altCount) {
+                        tileDx[a] = altDx[a][tid]
+                        tileDy[a] = altDy[a][tid]
+                    }
+                    for (y in y0 until y1) {
+                        val refRowOff = y * refStride
+                        for (x in x0 until x1) {
+                            val refIdxPx = refRowOff + x
+                            if (refIdxPx >= refBuf.size) continue
+                            val baseInt = refBuf[refIdxPx].toInt() and 0xFFFF
+                            val baseVal = baseInt.toFloat()
+                            val invSig = invSigmaLut[(baseInt shr 6).coerceIn(0, 1023)]
+
+                            var sumW = 1.0f
+                            var sumV = baseVal
+
+                            for (a in 0 until altCount) {
+                                val sx = x + tileDx[a]
+                                val sy = y + tileDy[a]
+                                if (sx < 0 || sx >= w || sy < 0 || sy >= h) continue
+                                val altBuf = altBufs[a]
+                                val altIdxPx = sy * altStrides[a] + sx
+                                if (altIdxPx < 0 || altIdxPx >= altBuf.size) continue
+                                val rawAlt = (altBuf[altIdxPx].toInt() and 0xFFFF).toFloat()
+                                val normAlt = blackLevel + (rawAlt - blackLevel) * expScales[a]
+                                val u = abs(normAlt - baseVal) * invSig
+                                val u2 = u * u
+                                val weight = 1.0f / (1.0f + u2 * u2)
+                                sumW += weight
+                                sumV += normAlt * weight
+                            }
+
+                            outShorts[refIdxPx] = (sumV / sumW).roundToInt().coerceIn(0, 65535).toShort()
+                        }
+                    }
+                }
+            }
+        }
+
+        val dt = System.currentTimeMillis() - t0
+        Log.i(TAG, "Merged ${validFrames.size} RAW frames (ref=#$refIdx) in ${dt}ms")
+        return BurstMergeResult(
+            mergedShorts = outShorts,
+            referenceIndex = refIdx,
+            framesUsed = validFrames.size
+        )
     }
 
     private fun selectSharpestFrameIndex(frames: List<BurstRawFrameInput>): Int {

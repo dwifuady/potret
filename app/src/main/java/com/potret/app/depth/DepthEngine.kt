@@ -12,6 +12,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
 import androidx.exifinterface.media.ExifInterface
+import com.potret.app.util.PotretWorkerPool
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -256,34 +257,36 @@ class DepthEngine(private val context: Context) {
         val rampRange = 0.36f
         val maxRadiusPx = (min(bw, bh) * 0.032f * clampedStrength).coerceIn(2f, 28f)
 
-        for (y in 0 until bh) {
-            val fy = (y.toFloat() / max(1, bh - 1)) * (dh - 1)
-            val dy0 = fy.toInt().coerceIn(0, dh - 2)
-            val wy = fy - dy0
-            val r0 = dy0 * dw
-            val r1 = (dy0 + 1) * dw
-            val rowOff = y * bw
-            for (x in 0 until bw) {
-                val idx = rowOff + x
-                val px = workPixels[idx]
-                val r = ((px shr 16) and 0xFF) / 255f
-                val g = ((px shr 8) and 0xFF) / 255f
-                val b = (px and 0xFF) / 255f
-                linR[idx] = r * r
-                linG[idx] = g * g
-                linB[idx] = b * b
+        PotretWorkerPool.parallelRange(bh, minChunk = 16) { yStart, yEnd ->
+            for (y in yStart until yEnd) {
+                val fy = (y.toFloat() / max(1, bh - 1)) * (dh - 1)
+                val dy0 = fy.toInt().coerceIn(0, dh - 2)
+                val wy = fy - dy0
+                val r0 = dy0 * dw
+                val r1 = (dy0 + 1) * dw
+                val rowOff = y * bw
+                for (x in 0 until bw) {
+                    val idx = rowOff + x
+                    val px = workPixels[idx]
+                    val r = ((px shr 16) and 0xFF) * (1f / 255f)
+                    val g = ((px shr 8) and 0xFF) * (1f / 255f)
+                    val b = (px and 0xFF) * (1f / 255f)
+                    linR[idx] = r * r
+                    linG[idx] = g * g
+                    linB[idx] = b * b
 
-                val fx = (x.toFloat() / max(1, bw - 1)) * (dw - 1)
-                val dx0 = fx.toInt().coerceIn(0, dw - 2)
-                val wx = fx - dx0
-                val d = (dVals[r0 + dx0] * (1f - wx) + dVals[r0 + dx0 + 1] * wx) * (1f - wy) +
-                    (dVals[r1 + dx0] * (1f - wx) + dVals[r1 + dx0 + 1] * wx) * wy
-                bDepth[idx] = d
+                    val fx = (x.toFloat() / max(1, bw - 1)) * (dw - 1)
+                    val dx0 = fx.toInt().coerceIn(0, dw - 2)
+                    val wx = fx - dx0
+                    val d = (dVals[r0 + dx0] * (1f - wx) + dVals[r0 + dx0 + 1] * wx) * (1f - wy) +
+                        (dVals[r1 + dx0] * (1f - wx) + dVals[r1 + dx0 + 1] * wx) * wy
+                    bDepth[idx] = d
 
-                val dist = (abs(d - focusDepth) - deadZone).coerceAtLeast(0f)
-                val normCoc = (dist / rampRange).coerceIn(0f, 1f)
-                val fgScale = if (d > focusDepth) 0.72f else 1.0f
-                bCoc[idx] = (normCoc * (0.65f + 0.35f * normCoc)) * fgScale
+                    val dist = (abs(d - focusDepth) - deadZone).coerceAtLeast(0f)
+                    val normCoc = (dist / rampRange).coerceIn(0f, 1f)
+                    val fgScale = if (d > focusDepth) 0.72f else 1.0f
+                    bCoc[idx] = (normCoc * (0.65f + 0.35f * normCoc)) * fgScale
+                }
             }
         }
 
@@ -296,79 +299,68 @@ class DepthEngine(private val context: Context) {
         val bokehG = FloatArray(bn)
         val bokehB = FloatArray(bn)
 
-        for (y in 0 until bh) {
-            val rowOff = y * bw
-            for (x in 0 until bw) {
-                val idx = rowOff + x
-                val centerCoc = bCoc[idx]
-                val centerDepth = bDepth[idx]
+        PotretWorkerPool.parallelRange(bh, minChunk = 16) { yStart, yEnd ->
+            for (y in yStart until yEnd) {
+                val rowOff = y * bw
+                for (x in 0 until bw) {
+                    val idx = rowOff + x
+                    val centerCoc = bCoc[idx]
+                    val centerDepth = bDepth[idx]
 
-                if (centerCoc < 0.02f) {
-                    bokehR[idx] = linR[idx]
-                    bokehG[idx] = linG[idx]
-                    bokehB[idx] = linB[idx]
-                    continue
-                }
-
-                val radius = centerCoc * maxRadiusPx
-                var sumR = linR[idx] * 0.25f
-                var sumG = linG[idx] * 0.25f
-                var sumB = linB[idx] * 0.25f
-                var sumW = 0.25f
-
-                for (t in 0 until tapCount) {
-                    val sx = (x + tapX[t] * radius).toInt().coerceIn(0, bw - 1)
-                    val sy = (y + tapY[t] * radius).toInt().coerceIn(0, bh - 1)
-                    val sIdx = sy * bw + sx
-                    val sampleDepth = bDepth[sIdx]
-                    val sampleCoc = bCoc[sIdx]
-
-                    val weight = if (sampleDepth > centerDepth + 0.06f && sampleCoc < centerCoc * 0.75f) {
-                        0.0f
-                    } else {
-                        val cocWeight = (sampleCoc / centerCoc.coerceAtLeast(0.05f)).coerceIn(0.15f, 1.0f)
-                        tapW[t] * cocWeight
+                    if (centerCoc < 0.02f) {
+                        bokehR[idx] = sqrt(linR[idx])
+                        bokehG[idx] = sqrt(linG[idx])
+                        bokehB[idx] = sqrt(linB[idx])
+                        continue
                     }
 
-                    if (weight > 0.001f) {
-                        sumR += linR[sIdx] * weight
-                        sumG += linG[sIdx] * weight
-                        sumB += linB[sIdx] * weight
-                        sumW += weight
-                    }
-                }
+                    val radius = centerCoc * maxRadiusPx
+                    var sumR = linR[idx] * 0.25f
+                    var sumG = linG[idx] * 0.25f
+                    var sumB = linB[idx] * 0.25f
+                    var sumW = 0.25f
+                    val invCenterCoc = 1f / centerCoc.coerceAtLeast(0.05f)
+                    val fgDepthThresh = centerDepth + 0.06f
+                    val fgCocThresh = centerCoc * 0.75f
 
-                val invW = 1f / sumW.coerceAtLeast(1e-4f)
-                bokehR[idx] = (sumR * invW).coerceIn(0f, 1f)
-                bokehG[idx] = (sumG * invW).coerceIn(0f, 1f)
-                bokehB[idx] = (sumB * invW).coerceIn(0f, 1f)
+                    for (t in 0 until tapCount) {
+                        val sx = (x + tapX[t] * radius).toInt().coerceIn(0, bw - 1)
+                        val sy = (y + tapY[t] * radius).toInt().coerceIn(0, bh - 1)
+                        val sIdx = sy * bw + sx
+                        val sampleDepth = bDepth[sIdx]
+                        val sampleCoc = bCoc[sIdx]
+
+                        if (sampleDepth > fgDepthThresh && sampleCoc < fgCocThresh) continue
+                        val cocWeight = (sampleCoc * invCenterCoc).coerceIn(0.15f, 1.0f)
+                        val weight = tapW[t] * cocWeight
+                        if (weight > 0.001f) {
+                            sumR += linR[sIdx] * weight
+                            sumG += linG[sIdx] * weight
+                            sumB += linB[sIdx] * weight
+                            sumW += weight
+                        }
+                    }
+
+                    val invW = 1f / sumW.coerceAtLeast(1e-4f)
+                    bokehR[idx] = sqrt((sumR * invW).coerceIn(0f, 1f))
+                    bokehG[idx] = sqrt((sumG * invW).coerceIn(0f, 1f))
+                    bokehB[idx] = sqrt((sumB * invW).coerceIn(0f, 1f))
+                }
             }
         }
 
-        for (i in 0 until bn) {
-            bokehR[i] = sqrt(bokehR[i])
-            bokehG[i] = sqrt(bokehG[i])
-            bokehB[i] = sqrt(bokehB[i])
-        }
-
         val outBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val stripRows = 64
-        val srcStrip = IntArray(w * stripRows)
-        val outStrip = IntArray(w * stripRows)
+        val fullPixels = IntArray(w * h)
+        source.getPixels(fullPixels, 0, w, 0, 0, w, h)
 
         val dScaleX = (dw - 1).toFloat() / max(1, w - 1)
         val dScaleY = (dh - 1).toFloat() / max(1, h - 1)
         val bScaleX = (bw - 1).toFloat() / max(1, w - 1)
         val bScaleY = (bh - 1).toFloat() / max(1, h - 1)
 
-        var yStart = 0
-        while (yStart < h) {
-            val hChunk = min(stripRows, h - yStart)
-            source.getPixels(srcStrip, 0, w, 0, yStart, w, hChunk)
-
-            for (ly in 0 until hChunk) {
-                val y = yStart + ly
-                val rowOff = ly * w
+        PotretWorkerPool.parallelRange(h, minChunk = 32) { yStart, yEnd ->
+            for (y in yStart until yEnd) {
+                val rowOff = y * w
 
                 val fyD = y * dScaleY
                 val dy0 = fyD.toInt().coerceIn(0, dh - 2)
@@ -393,11 +385,9 @@ class DepthEngine(private val context: Context) {
                     val normCoc = (dist / rampRange).coerceIn(0f, 1f)
                     val blend = (normCoc * normCoc * (3f - 2f * normCoc)).coerceIn(0f, 1f)
 
-                    val pIdx = rowOff + x
-                    val origPx = srcStrip[pIdx]
-                    if (blend <= 0.008f) {
-                        outStrip[pIdx] = origPx
-                    } else {
+                    if (blend > 0.008f) {
+                        val pIdx = rowOff + x
+                        val origPx = fullPixels[pIdx]
                         val fxB = x * bScaleX
                         val bx0 = fxB.toInt().coerceIn(0, bw - 2)
                         val wxB = fxB - bx0
@@ -409,20 +399,19 @@ class DepthEngine(private val context: Context) {
                         val bkb = (bokehB[br0 + bx0] * (1f - wxB) + bokehB[br0 + bx0 + 1] * wxB) * (1f - wyB) +
                             (bokehB[br1 + bx0] * (1f - wxB) + bokehB[br1 + bx0 + 1] * wxB) * wyB
 
-                        val or_ = ((origPx shr 16) and 0xFF) / 255f
-                        val og  = ((origPx shr 8) and 0xFF) / 255f
-                        val ob  = (origPx and 0xFF) / 255f
+                        val or_ = ((origPx shr 16) and 0xFF) * (1f / 255f)
+                        val og = ((origPx shr 8) and 0xFF) * (1f / 255f)
+                        val ob = (origPx and 0xFF) * (1f / 255f)
 
                         val fr = ((or_ + (bkr - or_) * blend).coerceIn(0f, 1f) * 255f + 0.5f).toInt()
-                        val fg = ((og  + (bkg - og)  * blend).coerceIn(0f, 1f) * 255f + 0.5f).toInt()
-                        val fb = ((ob  + (bkb - ob)  * blend).coerceIn(0f, 1f) * 255f + 0.5f).toInt()
-                        outStrip[pIdx] = (0xFF shl 24) or (fr shl 16) or (fg shl 8) or fb
+                        val fg = ((og + (bkg - og) * blend).coerceIn(0f, 1f) * 255f + 0.5f).toInt()
+                        val fb = ((ob + (bkb - ob) * blend).coerceIn(0f, 1f) * 255f + 0.5f).toInt()
+                        fullPixels[pIdx] = (0xFF shl 24) or (fr shl 16) or (fg shl 8) or fb
                     }
                 }
             }
-            outBmp.setPixels(outStrip, 0, w, 0, yStart, w, hChunk)
-            yStart += hChunk
         }
+        outBmp.setPixels(fullPixels, 0, w, 0, 0, w, h)
 
         Log.i(TAG, "Optical Portrait rendered ${w}x${h} (f/${"%.1f".format(fStop)}) in ${System.currentTimeMillis() - t0}ms")
         outBmp
@@ -504,21 +493,25 @@ class DepthEngine(private val context: Context) {
         val temp = FloatArray(w * h)
         val out = FloatArray(w * h)
 
-        for (y in 0 until h) {
-            val row = y * w
-            var sum = 0f
-            for (dx in -r..r) sum += src[row + dx.coerceIn(0, w - 1)]
-            for (x in 0 until w) {
-                temp[row + x] = sum * invDiv
-                sum += src[row + (x + r + 1).coerceAtMost(w - 1)] - src[row + (x - r).coerceAtLeast(0)]
+        PotretWorkerPool.parallelRange(h, minChunk = 32) { yStart, yEnd ->
+            for (y in yStart until yEnd) {
+                val row = y * w
+                var sum = 0f
+                for (dx in -r..r) sum += src[row + dx.coerceIn(0, w - 1)]
+                for (x in 0 until w) {
+                    temp[row + x] = sum * invDiv
+                    sum += src[row + (x + r + 1).coerceAtMost(w - 1)] - src[row + (x - r).coerceAtLeast(0)]
+                }
             }
         }
-        for (x in 0 until w) {
-            var sum = 0f
-            for (dy in -r..r) sum += temp[dy.coerceIn(0, h - 1) * w + x]
-            for (y in 0 until h) {
-                out[y * w + x] = sum * invDiv
-                sum += temp[(y + r + 1).coerceAtMost(h - 1) * w + x] - temp[(y - r).coerceAtLeast(0) * w + x]
+        PotretWorkerPool.parallelRange(w, minChunk = 32) { xStart, xEnd ->
+            for (x in xStart until xEnd) {
+                var sum = 0f
+                for (dy in -r..r) sum += temp[dy.coerceIn(0, h - 1) * w + x]
+                for (y in 0 until h) {
+                    out[y * w + x] = sum * invDiv
+                    sum += temp[(y + r + 1).coerceAtMost(h - 1) * w + x] - temp[(y - r).coerceAtLeast(0) * w + x]
+                }
             }
         }
         return out
@@ -602,13 +595,21 @@ class DepthEngine(private val context: Context) {
         ortSession = null
     }
 
+    suspend fun prewarmIfReady() = withContext(Dispatchers.Default) {
+        if (isModelReady()) {
+            runCatching { ensureSessionLoaded() }
+        }
+    }
+
+    @Synchronized
     private fun ensureSessionLoaded() {
         if (ortSession != null) return
         if (!isModelReady()) error("AI Depth model is not downloaded yet")
         val env = ortEnv ?: OrtEnvironment.getEnvironment().also { ortEnv = it }
         val opts = OrtSession.SessionOptions().apply {
-            setIntraOpNumThreads(4)
+            setIntraOpNumThreads(PotretWorkerPool.threadCount.coerceAtMost(6))
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            runCatching { addXnnpack(emptyMap()) }
         }
         ortSession = env.createSession(modelFile.absolutePath, opts)
     }
