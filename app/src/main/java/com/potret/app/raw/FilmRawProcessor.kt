@@ -44,7 +44,8 @@ object FilmRawProcessor {
         look: ColorLook,
         style: StyleAdjustment,
         customLut: CubeLut?,
-        lutStrength: Float = 0.85f
+        lutStrength: Float = 0.85f,
+        isIdealRaw: Boolean = false
     ): Bitmap {
         val t0 = System.currentTimeMillis()
 
@@ -52,8 +53,9 @@ object FilmRawProcessor {
             ?: CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB
         val whiteLevel = (chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: 1023)
             .toFloat().coerceAtLeast(255f)
-        val blackLevels = extractBlackLevels(chars, result)
-        val invRanges = FloatArray(4) { ch -> 1f / (whiteLevel - blackLevels[ch]).coerceAtLeast(1f) }
+        val sensorBlackLevels = extractBlackLevels(chars, result)
+        val blackLevels = if (isIdealRaw) FloatArray(4) { 0f } else sensorBlackLevels
+        val invRanges = FloatArray(4) { ch -> 1f / (whiteLevel - sensorBlackLevels[ch]).coerceAtLeast(1f) }
 
         val (rRow, rCol, bRow, bCol) = when (cfa) {
             CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB -> intArrayOf(0, 0, 1, 1)
@@ -73,7 +75,7 @@ object FilmRawProcessor {
         val outW = if (use2x2Binning) cropW / 2 else cropW
         val outH = if (use2x2Binning) cropH / 2 else cropH
 
-        val shadingMap = result?.get(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP)
+        val shadingMap = if (isIdealRaw) null else result?.get(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP)
         val shCols = shadingMap?.columnCount ?: 0
         val shRows = shadingMap?.rowCount ?: 0
         val shGains = if (shadingMap != null && shCols > 1 && shRows > 1) {

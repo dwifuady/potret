@@ -150,6 +150,12 @@ class GlCameraRenderer(
     private var previewDeviceRotationDeg: Int = 0
 
     @Volatile
+    private var bypassPreviewGrading: Boolean = false
+
+    @Volatile
+    private var bypassEncoderGrading: Boolean = false
+
+    @Volatile
     private var isRecording = false
 
     @Volatile
@@ -208,6 +214,11 @@ class GlCameraRenderer(
 
     fun setPreviewDeviceRotation(degrees: Int) {
         previewDeviceRotationDeg = degrees
+    }
+
+    fun setLogMonitoringState(isXiaomiLog: Boolean, enableMonitorLut: Boolean) {
+        bypassEncoderGrading = isXiaomiLog
+        bypassPreviewGrading = isXiaomiLog && !enableMonitorLut
     }
 
     fun requestSecondarySurfaceTexture(onReady: (SurfaceTexture) -> Unit) {
@@ -712,7 +723,8 @@ class GlCameraRenderer(
                     rotationDeg = 0f,
                     flipY = false,
                     applyCinemaBars = bakeCinemaBars,
-                    isPreviewSurface = true
+                    isPreviewSurface = true,
+                    bypassGrading = bypassPreviewGrading
                 )
                 EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
 
@@ -815,7 +827,8 @@ class GlCameraRenderer(
                         rotationDeg = encoderRotationDeg,
                         flipY = false,
                         applyCinemaBars = bakeCinemaBars,
-                        isPreviewSurface = false
+                        isPreviewSurface = false,
+                        bypassGrading = bypassEncoderGrading
                     )
                     EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, adjustedTsNs)
                     EGL14.eglSwapBuffers(eglDisplay, encoderEglSurface)
@@ -878,7 +891,8 @@ class GlCameraRenderer(
                 rotationDeg = req.rotationDeg,
                 flipY = true,
                 applyCinemaBars = applyCinemaBars,
-                isPreviewSurface = false
+                isPreviewSurface = false,
+                bypassGrading = bypassPreviewGrading
             )
 
             val buf = ByteBuffer.allocateDirect(req.width * req.height * 4).order(ByteOrder.nativeOrder())
@@ -906,7 +920,8 @@ class GlCameraRenderer(
         rotationDeg: Float,
         flipY: Boolean,
         applyCinemaBars: Boolean,
-        isPreviewSurface: Boolean
+        isPreviewSurface: Boolean,
+        bypassGrading: Boolean = false
     ) {
         GLES30.glViewport(0, 0, targetWidth, targetHeight)
         GLES30.glClearColor(0.04f, 0.04f, 0.045f, 1.0f)
@@ -942,7 +957,8 @@ class GlCameraRenderer(
                 flipY = flipY,
                 cornerRadius = 0f,
                 cinemaBarX = barX,
-                cinemaBarY = barY
+                cinemaBarY = barY,
+                bypassGrading = bypassGrading
             )
             return
         }
@@ -976,7 +992,8 @@ class GlCameraRenderer(
                 flipY = flipY,
                 cornerRadius = 0f,
                 cinemaBarX = 0f,
-                cinemaBarY = 0f
+                cinemaBarY = 0f,
+                bypassGrading = bypassGrading
             )
 
             val pip = ViewfinderGeometry.pipGlViewport(targetWidth, targetHeight, flipY)
@@ -998,7 +1015,8 @@ class GlCameraRenderer(
                 flipY = flipY,
                 cornerRadius = 0.11f,
                 cinemaBarX = 0f,
-                cinemaBarY = 0f
+                cinemaBarY = 0f,
+                bypassGrading = bypassGrading
             )
             GLES30.glDisable(GLES30.GL_BLEND)
         } else {
@@ -1008,12 +1026,14 @@ class GlCameraRenderer(
                 drawQuad(
                     prog, mainTex, mainMat, mainW, mainH, mainOrient,
                     vpX = 0, vpY = 0, vpW = halfW, vpH = targetHeight,
-                    rotationDeg = rotationDeg, flipY = flipY, cornerRadius = 0f, cinemaBarX = 0f, cinemaBarY = 0f
+                    rotationDeg = rotationDeg, flipY = flipY, cornerRadius = 0f, cinemaBarX = 0f, cinemaBarY = 0f,
+                    bypassGrading = bypassGrading
                 )
                 drawQuad(
                     prog, subTex, subMat, subW, subH, subOrient,
                     vpX = halfW + gap, vpY = 0, vpW = targetWidth - halfW - gap, vpH = targetHeight,
-                    rotationDeg = rotationDeg, flipY = flipY, cornerRadius = 0f, cinemaBarX = 0f, cinemaBarY = 0f
+                    rotationDeg = rotationDeg, flipY = flipY, cornerRadius = 0f, cinemaBarX = 0f, cinemaBarY = 0f,
+                    bypassGrading = bypassGrading
                 )
             } else {
                 val gap = (targetHeight * 0.004f).roundToInt().coerceAtLeast(2)
@@ -1023,12 +1043,14 @@ class GlCameraRenderer(
                 drawQuad(
                     prog, mainTex, mainMat, mainW, mainH, mainOrient,
                     vpX = 0, vpY = topY, vpW = targetWidth, vpH = targetHeight - halfH - gap,
-                    rotationDeg = rotationDeg, flipY = flipY, cornerRadius = 0f, cinemaBarX = 0f, cinemaBarY = 0f
+                    rotationDeg = rotationDeg, flipY = flipY, cornerRadius = 0f, cinemaBarX = 0f, cinemaBarY = 0f,
+                    bypassGrading = bypassGrading
                 )
                 drawQuad(
                     prog, subTex, subMat, subW, subH, subOrient,
                     vpX = 0, vpY = botY, vpW = targetWidth, vpH = halfH,
-                    rotationDeg = rotationDeg, flipY = flipY, cornerRadius = 0f, cinemaBarX = 0f, cinemaBarY = 0f
+                    rotationDeg = rotationDeg, flipY = flipY, cornerRadius = 0f, cinemaBarX = 0f, cinemaBarY = 0f,
+                    bypassGrading = bypassGrading
                 )
             }
         }

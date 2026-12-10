@@ -97,6 +97,11 @@ data class CameraUiState(
     val audioLevelR: Float = 0f,
     val showVideoDrawer: Boolean = false,
     val enable10BitHlg: Boolean = false,
+    val enableXiaomiLog: Boolean = false,
+    val enableLogMonitorLut: Boolean = true,
+    val enableHardwareHdr: Boolean = false,
+    val enableBurstRaw: Boolean = true,
+    val enableIdealRaw: Boolean = false,
     val enableFilmRaw: Boolean = false,
     val filmRawSettings: FilmRawSettings = FilmRawSettings(),
     val portraitAperture: PortraitAperture = PortraitAperture.F2_0,
@@ -139,6 +144,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private val keyCinemaShutter = booleanPreferencesKey("enable_cinema_shutter")
     private val keyAudioMic = stringPreferencesKey("audio_mic_mode")
     private val keyHlg10 = booleanPreferencesKey("enable_10bit_hlg")
+    private val keyXiaomiLog = booleanPreferencesKey("enable_xiaomi_log")
+    private val keyLogMonitorLut = booleanPreferencesKey("enable_log_monitor_lut")
+    private val keyHardwareHdr = booleanPreferencesKey("enable_hardware_hdr")
+    private val keyBurstRaw = booleanPreferencesKey("enable_burst_raw")
+    private val keyIdealRaw = booleanPreferencesKey("enable_ideal_raw")
     private val keyFilmRaw = booleanPreferencesKey("enable_film_raw")
     private val keyHalation = floatPreferencesKey("film_raw_halation")
     private val keyGrain = floatPreferencesKey("film_raw_grain")
@@ -189,6 +199,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 st.dualViewLayout != DualViewLayout.OFF -> "Dual-View video"
                 st.videoQuality.isSlowMo -> "2.5× Slow-Mo video"
                 st.videoQuality.isOpenGate -> "4:3 Open-Gate video"
+                st.runtime.isXiaomiLogActive -> "10-bit Xiaomi Log video"
                 st.enable10BitHlg -> "10-bit HLG10 video"
                 else -> "Video"
             }
@@ -266,6 +277,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             val savedMic = AudioMicMode.entries.firstOrNull { it.name == prefs[keyAudioMic] }
                 ?: AudioMicMode.STANDARD
             val savedHlg10 = prefs[keyHlg10] ?: false
+            val savedXiaomiLog = (prefs[keyXiaomiLog] ?: false) && hardwareReport.vendorCapabilities.supportsXiaomiLog
+            val savedLogMonitorLut = prefs[keyLogMonitorLut] ?: true
+            val defaultHwHdr = hardwareReport.vendorCapabilities.supportsHardwareVideoHdr ||
+                hardwareReport.vendorCapabilities.supportsHardwarePhotoHdr
+            val savedHardwareHdr = (prefs[keyHardwareHdr] ?: defaultHwHdr) && defaultHwHdr
+            val savedBurstRaw = prefs[keyBurstRaw] ?: true
+            val savedIdealRaw = (prefs[keyIdealRaw] ?: false) && hardwareReport.vendorCapabilities.supportsIdealRaw
             val savedFilmRaw = prefs[keyFilmRaw] ?: false
             val savedHalation = prefs[keyHalation] ?: 0.32f
             val savedGrain = prefs[keyGrain] ?: 0.20f
@@ -286,7 +304,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 stabilization = savedStab,
                 cinemaFrame = savedCinemaFrame,
                 cinemaShutter = savedCinemaShutter,
-                micMode = savedMic
+                micMode = savedMic,
+                enableXiaomiLog = savedXiaomiLog,
+                enableLogMonitorLut = savedLogMonitorLut,
+                enableHardwareHdr = savedHardwareHdr,
+                enableBurstRaw = savedBurstRaw,
+                enableIdealRaw = savedIdealRaw
             )
 
             _uiState.update {
@@ -302,6 +325,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     enableCinemaShutter = savedCinemaShutter,
                     audioMicMode = savedMic,
                     enable10BitHlg = savedHlg10,
+                    enableXiaomiLog = savedXiaomiLog,
+                    enableLogMonitorLut = savedLogMonitorLut,
+                    enableHardwareHdr = savedHardwareHdr,
+                    enableBurstRaw = savedBurstRaw,
+                    enableIdealRaw = savedIdealRaw,
                     enableFilmRaw = savedFilmRaw,
                     filmRawSettings = rawSettings,
                     portraitAperture = savedPortraitAp,
@@ -634,11 +662,133 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun toggle10BitHlg() {
         if (_uiState.value.runtime.isRecording) return
         val next = !_uiState.value.enable10BitHlg
-        _uiState.update { it.copy(enable10BitHlg = next) }
+        _uiState.update {
+            it.copy(
+                enable10BitHlg = next,
+                enableXiaomiLog = if (!next) false else it.enableXiaomiLog
+            )
+        }
+        if (!next) cameraController.setEnableXiaomiLog(false)
         cameraController.setEnable10BitHlg(next)
         showToast(if (next) "10-bit HLG10 Video enabled" else "Standard 8-bit Video enabled")
         viewModelScope.launch {
-            appContext.potretPrefs.edit { it[keyHlg10] = next }
+            appContext.potretPrefs.edit {
+                it[keyHlg10] = next
+                if (!next) it[keyXiaomiLog] = false
+            }
+        }
+    }
+
+    fun cycleVideoColorProfile() {
+        if (_uiState.value.runtime.isRecording) return
+        val st = _uiState.value
+        val canLog = hardwareReport.vendorCapabilities.supportsXiaomiLog && !st.runtime.isFrontCamera
+        when {
+            !st.enable10BitHlg && !st.enableXiaomiLog -> {
+                _uiState.update { it.copy(enable10BitHlg = true, enableXiaomiLog = false) }
+                cameraController.setEnableXiaomiLog(false)
+                cameraController.setEnable10BitHlg(true)
+                showToast("10-bit HLG10 Video enabled")
+                viewModelScope.launch {
+                    appContext.potretPrefs.edit {
+                        it[keyHlg10] = true
+                        it[keyXiaomiLog] = false
+                    }
+                }
+            }
+            st.enable10BitHlg && !st.enableXiaomiLog && canLog -> {
+                _uiState.update { it.copy(enable10BitHlg = true, enableXiaomiLog = true) }
+                cameraController.setEnable10BitHlg(true)
+                cameraController.setEnableXiaomiLog(true)
+                showToast(
+                    if (st.enableLogMonitorLut) "10-bit Xiaomi Log + Live Monitor LUT" else "10-bit Xiaomi Log (Flat)"
+                )
+                viewModelScope.launch {
+                    appContext.potretPrefs.edit {
+                        it[keyHlg10] = true
+                        it[keyXiaomiLog] = true
+                    }
+                }
+            }
+            else -> {
+                _uiState.update { it.copy(enable10BitHlg = false, enableXiaomiLog = false) }
+                cameraController.setEnableXiaomiLog(false)
+                cameraController.setEnable10BitHlg(false)
+                showToast("Standard 8-bit Video enabled")
+                viewModelScope.launch {
+                    appContext.potretPrefs.edit {
+                        it[keyHlg10] = false
+                        it[keyXiaomiLog] = false
+                    }
+                }
+            }
+        }
+    }
+
+    fun toggleXiaomiLog() {
+        if (_uiState.value.runtime.isRecording) return
+        if (!hardwareReport.vendorCapabilities.supportsXiaomiLog) return
+        val next = !_uiState.value.enableXiaomiLog
+        _uiState.update {
+            it.copy(
+                enableXiaomiLog = next,
+                enable10BitHlg = if (next) true else it.enable10BitHlg
+            )
+        }
+        if (next) cameraController.setEnable10BitHlg(true)
+        cameraController.setEnableXiaomiLog(next)
+        showToast(
+            if (next) "10-bit Xiaomi Log enabled (clean flat file + live LUT monitor)"
+            else "Xiaomi Log disabled"
+        )
+        viewModelScope.launch {
+            appContext.potretPrefs.edit {
+                it[keyXiaomiLog] = next
+                if (next) it[keyHlg10] = true
+            }
+        }
+    }
+
+    fun toggleLogMonitorLut() {
+        val next = !_uiState.value.enableLogMonitorLut
+        _uiState.update { it.copy(enableLogMonitorLut = next) }
+        cameraController.setEnableLogMonitorLut(next)
+        showToast(if (next) "Live Monitoring LUT on (recording stays flat Log)" else "Viewing raw flat Xiaomi Log")
+        viewModelScope.launch {
+            appContext.potretPrefs.edit { it[keyLogMonitorLut] = next }
+        }
+    }
+
+    fun toggleHardwareHdr() {
+        if (_uiState.value.runtime.isRecording) return
+        val next = !_uiState.value.enableHardwareHdr
+        _uiState.update { it.copy(enableHardwareHdr = next) }
+        cameraController.setEnableHardwareHdr(next)
+        showToast(if (next) "Hardware HDR (Spectra) enabled" else "Hardware HDR disabled")
+        viewModelScope.launch {
+            appContext.potretPrefs.edit { it[keyHardwareHdr] = next }
+        }
+    }
+
+    fun toggleBurstRaw() {
+        val next = !_uiState.value.enableBurstRaw
+        _uiState.update { it.copy(enableBurstRaw = next) }
+        cameraController.setEnableBurstRaw(next)
+        showToast(if (next) "4-Frame Burst RAW (HDR+) enabled" else "Single-frame Film RAW enabled")
+        viewModelScope.launch {
+            appContext.potretPrefs.edit { it[keyBurstRaw] = next }
+        }
+    }
+
+    fun toggleIdealRaw() {
+        if (_uiState.value.runtime.isRecording) return
+        if (!hardwareReport.vendorCapabilities.supportsIdealRaw) return
+        val next = !_uiState.value.enableIdealRaw
+        _uiState.update { it.copy(enableIdealRaw = next) }
+        cameraController.setEnableIdealRaw(next)
+        showToast(if (next) "Spectra Ideal RAW enabled" else "Standard sensor RAW restored")
+        viewModelScope.launch {
+            appContext.potretPrefs.edit { it[keyIdealRaw] = next }
         }
     }
 

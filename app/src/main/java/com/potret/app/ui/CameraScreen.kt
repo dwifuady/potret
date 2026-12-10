@@ -504,6 +504,14 @@ fun CameraScreen(
                                 fontFamily = FontFamily.Monospace,
                                 fontWeight = FontWeight.Bold
                             )
+                        } else if (state.runtime.isXiaomiLogActive) {
+                            Text(
+                                text = "LOG10",
+                                color = PotretColors.FocusGold,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold
+                            )
                         } else if (state.runtime.is10BitHlgActive) {
                             Text(
                                 text = "10B",
@@ -577,20 +585,27 @@ fun CameraScreen(
                         }
 
                         if (viewModel.hardwareReport.supportsRear10BitHlg && state.dualViewLayout == DualViewLayout.OFF && !state.videoQuality.isSlowMo) {
+                            val isLog = state.enableXiaomiLog && viewModel.hardwareReport.vendorCapabilities.supportsXiaomiLog && !state.runtime.isFrontCamera
+                            val isTenBit = isLog || state.enable10BitHlg
+                            val badgeText = when {
+                                isLog -> "LOG 10B"
+                                state.enable10BitHlg -> "HLG10"
+                                else -> "8-BIT"
+                            }
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(18.dp))
-                                    .background(if (state.enable10BitHlg) Color(0xD9F3C65F) else PotretColors.PillBg)
+                                    .background(if (isTenBit) Color(0xD9F3C65F) else PotretColors.PillBg)
                                     .border(1.dp, PotretColors.PillBorder, RoundedCornerShape(18.dp))
                                     .clickable {
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        viewModel.toggle10BitHlg()
+                                        viewModel.cycleVideoColorProfile()
                                     }
                                     .padding(horizontal = 9.dp, vertical = 7.dp)
                             ) {
                                 Text(
-                                    text = if (state.enable10BitHlg) "HLG10" else "8-BIT",
-                                    color = if (state.enable10BitHlg) PotretColors.Obsidian else PotretColors.MutedText,
+                                    text = badgeText,
+                                    color = if (isTenBit) PotretColors.Obsidian else PotretColors.MutedText,
                                     fontSize = 10.sp,
                                     fontFamily = FontFamily.Monospace,
                                     fontWeight = FontWeight.Bold
@@ -731,10 +746,16 @@ fun CameraScreen(
                 VideoProDrawer(
                     selectedQuality = state.videoQuality,
                     supportsDualView = viewModel.hardwareReport.supportsConcurrentDualView,
+                    supportsHorizonLock = viewModel.hardwareReport.vendorCapabilities.supportsHorizonLock,
+                    supportsXiaomiLog = viewModel.hardwareReport.vendorCapabilities.supportsXiaomiLog,
+                    supportsVideoHdr = viewModel.hardwareReport.vendorCapabilities.supportsHardwareVideoHdr,
                     dualViewLayout = state.dualViewLayout,
                     cinemaFrameMode = state.cinemaFrameMode,
                     stabilization = state.videoStabilization,
                     cinemaShutter = state.enableCinemaShutter,
+                    xiaomiLog = state.enableXiaomiLog,
+                    logMonitorLut = state.enableLogMonitorLut,
+                    hardwareHdr = state.enableHardwareHdr,
                     micMode = state.audioMicMode,
                     onSelectQuality = {
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -755,6 +776,18 @@ fun CameraScreen(
                     onToggleCinemaShutter = {
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         viewModel.toggleCinemaShutter()
+                    },
+                    onToggleXiaomiLog = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        viewModel.toggleXiaomiLog()
+                    },
+                    onToggleLogMonitorLut = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        viewModel.toggleLogMonitorLut()
+                    },
+                    onToggleHardwareHdr = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        viewModel.toggleHardwareHdr()
                     },
                     onSelectMicMode = {
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -1231,6 +1264,12 @@ fun CameraScreen(
                     enable10BitHlg = state.enable10BitHlg,
                     supports10Bit = viewModel.hardwareReport.supportsRear10BitHlg,
                     onToggle10BitHlg = { viewModel.toggle10BitHlg() },
+                    enableXiaomiLog = state.enableXiaomiLog,
+                    enableLogMonitorLut = state.enableLogMonitorLut,
+                    onToggleXiaomiLog = { viewModel.toggleXiaomiLog() },
+                    onToggleLogMonitorLut = { viewModel.toggleLogMonitorLut() },
+                    enableHardwareHdr = state.enableHardwareHdr,
+                    onToggleHardwareHdr = { viewModel.toggleHardwareHdr() },
                     videoStabilization = state.videoStabilization,
                     onSelectStabilization = { viewModel.setVideoStabilization(it) },
                     cinemaFrameMode = state.cinemaFrameMode,
@@ -1240,8 +1279,12 @@ fun CameraScreen(
                     audioMicMode = state.audioMicMode,
                     onSelectAudioMicMode = { viewModel.setAudioMicMode(it) },
                     enableFilmRaw = state.enableFilmRaw,
+                    enableBurstRaw = state.enableBurstRaw,
+                    enableIdealRaw = state.enableIdealRaw,
                     filmRawSettings = state.filmRawSettings,
                     onToggleFilmRaw = { viewModel.toggleFilmRaw() },
+                    onToggleBurstRaw = { viewModel.toggleBurstRaw() },
+                    onToggleIdealRaw = { viewModel.toggleIdealRaw() },
                     onUpdateFilmRawSettings = { h, g -> viewModel.updateFilmRawSettings(h, g) },
                     appUpdate = state.appUpdate,
                     onCheckUpdates = { viewModel.checkForAppUpdates(manual = true) },
@@ -1885,16 +1928,25 @@ private fun CinemaGuidesOverlay(deviceRotationDeg: Int) {
 private fun VideoProDrawer(
     selectedQuality: VideoQuality,
     supportsDualView: Boolean,
+    supportsHorizonLock: Boolean,
+    supportsXiaomiLog: Boolean,
+    supportsVideoHdr: Boolean,
     dualViewLayout: DualViewLayout,
     cinemaFrameMode: CinemaFrameMode,
     stabilization: VideoStabilizationMode,
     cinemaShutter: Boolean,
+    xiaomiLog: Boolean,
+    logMonitorLut: Boolean,
+    hardwareHdr: Boolean,
     micMode: AudioMicMode,
     onSelectQuality: (VideoQuality) -> Unit,
     onSelectDualView: (DualViewLayout) -> Unit,
     onSelectCinemaFrame: (CinemaFrameMode) -> Unit,
     onSelectStabilization: (VideoStabilizationMode) -> Unit,
     onToggleCinemaShutter: () -> Unit,
+    onToggleXiaomiLog: () -> Unit,
+    onToggleLogMonitorLut: () -> Unit,
+    onToggleHardwareHdr: () -> Unit,
     onSelectMicMode: (AudioMicMode) -> Unit
 ) {
     Column(
@@ -1972,20 +2024,46 @@ private fun VideoProDrawer(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            VideoStabilizationMode.entries.forEach { st ->
-                DrawerPill(
-                    text = "Stab: ${st.label}",
-                    selected = st == stabilization,
-                    accentGold = false,
-                    onClick = { onSelectStabilization(st) }
-                )
-            }
+            VideoStabilizationMode.entries
+                .filter { it != VideoStabilizationMode.HORIZON_LOCK || supportsHorizonLock }
+                .forEach { st ->
+                    DrawerPill(
+                        text = if (st == VideoStabilizationMode.HORIZON_LOCK) st.label else "Stab: ${st.label}",
+                        selected = st == stabilization,
+                        accentGold = st == VideoStabilizationMode.HORIZON_LOCK,
+                        onClick = { onSelectStabilization(st) }
+                    )
+                }
             DrawerPill(
                 text = "180° Shutter",
                 selected = cinemaShutter,
                 accentGold = true,
                 onClick = onToggleCinemaShutter
             )
+            if (supportsXiaomiLog) {
+                DrawerPill(
+                    text = "Xiaomi Log 10B",
+                    selected = xiaomiLog,
+                    accentGold = true,
+                    onClick = onToggleXiaomiLog
+                )
+                if (xiaomiLog) {
+                    DrawerPill(
+                        text = if (logMonitorLut) "Monitor LUT: On" else "Monitor LUT: Off",
+                        selected = logMonitorLut,
+                        accentGold = false,
+                        onClick = onToggleLogMonitorLut
+                    )
+                }
+            }
+            if (supportsVideoHdr && !xiaomiLog) {
+                DrawerPill(
+                    text = "HW HDR",
+                    selected = hardwareHdr,
+                    accentGold = true,
+                    onClick = onToggleHardwareHdr
+                )
+            }
             AudioMicMode.entries.forEach { mic ->
                 DrawerPill(
                     text = "Mic: ${mic.label}",
@@ -2048,6 +2126,12 @@ private fun SettingsAndHardwareSheet(
     enable10BitHlg: Boolean,
     supports10Bit: Boolean,
     onToggle10BitHlg: () -> Unit,
+    enableXiaomiLog: Boolean,
+    enableLogMonitorLut: Boolean,
+    onToggleXiaomiLog: () -> Unit,
+    onToggleLogMonitorLut: () -> Unit,
+    enableHardwareHdr: Boolean,
+    onToggleHardwareHdr: () -> Unit,
     videoStabilization: VideoStabilizationMode,
     onSelectStabilization: (VideoStabilizationMode) -> Unit,
     cinemaFrameMode: CinemaFrameMode,
@@ -2057,8 +2141,12 @@ private fun SettingsAndHardwareSheet(
     audioMicMode: AudioMicMode,
     onSelectAudioMicMode: (AudioMicMode) -> Unit,
     enableFilmRaw: Boolean,
+    enableBurstRaw: Boolean,
+    enableIdealRaw: Boolean,
     filmRawSettings: com.potret.app.raw.FilmRawSettings,
     onToggleFilmRaw: () -> Unit,
+    onToggleBurstRaw: () -> Unit,
+    onToggleIdealRaw: () -> Unit,
     onUpdateFilmRawSettings: (Float, Float) -> Unit,
     appUpdate: AppUpdateUiState,
     onCheckUpdates: () -> Unit,
@@ -2170,6 +2258,71 @@ private fun SettingsAndHardwareSheet(
             }
         }
 
+        if (report.vendorCapabilities.supportsXiaomiLog && supports10Bit) {
+            Spacer(modifier = Modifier.height(12.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("10-Bit Xiaomi Log Video", color = PotretColors.WarmWhite, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                    Text("Record flat high-latitude Log straight from ISP", color = PotretColors.MutedText, fontSize = 12.sp)
+                }
+                Switch(
+                    checked = enableXiaomiLog,
+                    onCheckedChange = { onToggleXiaomiLog() },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = PotretColors.WarmWhite,
+                        checkedTrackColor = PotretColors.FocusGold
+                    )
+                )
+            }
+            if (enableXiaomiLog) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Live Monitoring LUT", color = PotretColors.WarmWhite, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                        Text("Preview active Look/LUT on screen while saving flat Log", color = PotretColors.MutedText, fontSize = 12.sp)
+                    }
+                    Switch(
+                        checked = enableLogMonitorLut,
+                        onCheckedChange = { onToggleLogMonitorLut() },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = PotretColors.WarmWhite,
+                            checkedTrackColor = PotretColors.FocusGold
+                        )
+                    )
+                }
+            }
+        }
+
+        if (report.vendorCapabilities.supportsHardwareVideoHdr || report.vendorCapabilities.supportsHardwarePhotoHdr) {
+            Spacer(modifier = Modifier.height(12.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Hardware HDR (Spectra ISP)", color = PotretColors.WarmWhite, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                    Text("Hardware Video HDR & Photo SHDR/DCG highlight recovery", color = PotretColors.MutedText, fontSize = 12.sp)
+                }
+                Switch(
+                    checked = enableHardwareHdr,
+                    onCheckedChange = { onToggleHardwareHdr() },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = PotretColors.WarmWhite,
+                        checkedTrackColor = PotretColors.FocusGold
+                    )
+                )
+            }
+        }
+
         Spacer(modifier = Modifier.height(18.dp))
         HorizontalDivider(color = PotretColors.PillBorder)
         Spacer(modifier = Modifier.height(18.dp))
@@ -2186,15 +2339,20 @@ private fun SettingsAndHardwareSheet(
         Text("Stabilization", color = PotretColors.WarmWhite, fontSize = 14.sp, fontWeight = FontWeight.Medium)
         Text(videoStabilization.subtitle, color = PotretColors.MutedText, fontSize = 12.sp)
         Spacer(modifier = Modifier.height(6.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            VideoStabilizationMode.entries.forEach { mode ->
-                DrawerPill(
-                    text = mode.label,
-                    selected = mode == videoStabilization,
-                    accentGold = false,
-                    onClick = { onSelectStabilization(mode) }
-                )
-            }
+        Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            VideoStabilizationMode.entries
+                .filter { it != VideoStabilizationMode.HORIZON_LOCK || report.vendorCapabilities.supportsHorizonLock }
+                .forEach { mode ->
+                    DrawerPill(
+                        text = mode.label,
+                        selected = mode == videoStabilization,
+                        accentGold = mode == VideoStabilizationMode.HORIZON_LOCK,
+                        onClick = { onSelectStabilization(mode) }
+                    )
+                }
         }
 
         Spacer(modifier = Modifier.height(12.dp))
@@ -2280,6 +2438,48 @@ private fun SettingsAndHardwareSheet(
                     checkedTrackColor = PotretColors.FocusGold
                 )
             )
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("4-Frame Burst RAW (HDR+)", color = PotretColors.WarmWhite, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                Text("Align & merge 4 linear RAW frames for cleaner low-light shadows", color = PotretColors.MutedText, fontSize = 12.sp)
+            }
+            Switch(
+                checked = enableBurstRaw,
+                onCheckedChange = { onToggleBurstRaw() },
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = PotretColors.WarmWhite,
+                    checkedTrackColor = PotretColors.FocusGold
+                )
+            )
+        }
+
+        if (report.vendorCapabilities.supportsIdealRaw) {
+            Spacer(modifier = Modifier.height(12.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Spectra Ideal RAW", color = PotretColors.WarmWhite, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                    Text("Use ISP pre-cleaned linear Bayer (hardware BPC & roll-off)", color = PotretColors.MutedText, fontSize = 12.sp)
+                }
+                Switch(
+                    checked = enableIdealRaw,
+                    onCheckedChange = { onToggleIdealRaw() },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = PotretColors.WarmWhite,
+                        checkedTrackColor = PotretColors.FocusGold
+                    )
+                )
+            }
         }
 
         Spacer(modifier = Modifier.height(18.dp))
@@ -2450,6 +2650,10 @@ private fun SettingsAndHardwareSheet(
             DiagnosticLine("Rear Logical Zoom", report.rearZoomRange)
             DiagnosticLine("Ultrawide in Logical 0", if (report.supportsRearUltrawideInLogical) "YES (Seamless)" else "Separate ID")
             DiagnosticLine("Rear 10-bit HLG10", if (report.supportsRear10BitHlg) "UNLOCKED" else "Not exposed")
+            DiagnosticLine("10-bit Xiaomi Log", if (report.vendorCapabilities.supportsXiaomiLog) "UNLOCKED" else "Not exposed")
+            DiagnosticLine("Horizon Lock EIS", if (report.vendorCapabilities.supportsHorizonLock) "UNLOCKED" else "Not exposed")
+            DiagnosticLine("Hardware HDR (ISP)", if (report.vendorCapabilities.supportsHardwareVideoHdr || report.vendorCapabilities.supportsHardwarePhotoHdr) "UNLOCKED" else "Not exposed")
+            DiagnosticLine("Spectra Ideal RAW", if (report.vendorCapabilities.supportsIdealRaw) "UNLOCKED" else "Not exposed")
             DiagnosticLine("Dual-View Concurrent", if (report.supportsConcurrentDualView) "UNLOCKED (Rear + Front)" else "Not exposed")
             DiagnosticLine("Slow-Mo Engine", "2.5× Cinema (60→24fps, Full LUTs)")
             DiagnosticLine(

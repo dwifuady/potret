@@ -68,6 +68,7 @@ data class HardwareProbeReport(
     val supportsConcurrentDualView: Boolean = false,
     val supportsSlowMo120: Boolean = false,
     val slowMo120BestSize: String? = null,
+    val vendorCapabilities: VendorCapabilities = VendorCapabilities(),
     val cameras: List<CameraSpec>,
     val recommendedLensPresets: List<LensPreset>
 )
@@ -115,6 +116,8 @@ object CameraHardwareProbe {
         }.getOrDefault(emptyList())
 
         val backSpec = specs.firstOrNull { it.id == backId }
+        val backChars = runCatching { cameraManager.getCameraCharacteristics(backId) }.getOrNull()
+        val vendorCaps = XiaomiVendorTags.probeCapabilities(backChars)
         val minZoom = backSpec?.minZoomRatio ?: 1.0f
         val maxZoom = backSpec?.maxZoomRatio ?: 10.0f
         val supportsHlg = backSpec?.dynamicRangeProfiles?.contains("HLG10") == true
@@ -143,6 +146,7 @@ object CameraHardwareProbe {
             supportsConcurrentDualView = supportsDualView,
             supportsSlowMo120 = bestSlowMoSize != null,
             slowMo120BestSize = bestSlowMoSize,
+            vendorCapabilities = vendorCaps,
             cameras = specs,
             recommendedLensPresets = presets
         )

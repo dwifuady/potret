@@ -49,6 +49,10 @@ import com.potret.app.hardware.CameraHardwareProbe
 import com.potret.app.hardware.CameraSpec
 import com.potret.app.hardware.HardwareProbeReport
 import com.potret.app.hardware.LensRole
+import com.potret.app.hardware.VendorTagBinder
+import com.potret.app.hardware.XiaomiVendorTags
+import com.potret.app.raw.BurstRawFrameInput
+import com.potret.app.raw.BurstRawMerger
 import com.potret.app.raw.FilmRawProcessor
 import com.potret.app.raw.FilmRawSettings
 import com.potret.app.video.AudioMicMode
@@ -96,6 +100,10 @@ data class CameraRuntimeInfo(
     val isRecording: Boolean = false,
     val isRecordingPaused: Boolean = false,
     val is10BitHlgActive: Boolean = false,
+    val isXiaomiLogActive: Boolean = false,
+    val isHorizonLockActive: Boolean = false,
+    val isHardwareHdrActive: Boolean = false,
+    val isIdealRawActive: Boolean = false,
     val isFilmRawActive: Boolean = false,
     val isDevelopingFilmRaw: Boolean = false,
     val developingLabel: String? = null,
@@ -134,7 +142,13 @@ private data class PendingRawFrame(
     val style: StyleAdjustment,
     val customLut: CubeLut?,
     val lutStrength: Float,
-    val rawSettings: FilmRawSettings
+    val rawSettings: FilmRawSettings,
+    val isIdealRaw: Boolean = false
+)
+
+private class PendingRawBurst(
+    val expectedCount: Int,
+    val pairs: MutableList<Pair<PendingRawFrame, TotalCaptureResult?>> = mutableListOf()
 )
 
 class CameraController(
@@ -168,6 +182,7 @@ class CameraController(
     private var imageReader: ImageReader? = null
     private var rawImageReader: ImageReader? = null
     private var currentCharacteristics: CameraCharacteristics? = null
+    private var vendorTagBinder: VendorTagBinder = VendorTagBinder(null)
 
     private var secondarySurfaceTexture: SurfaceTexture? = null
     private var secondaryPreviewSurface: Surface? = null
@@ -189,6 +204,11 @@ class CameraController(
     private var currentCustomLut: CubeLut? = null
     private var currentLutStrength: Float = 0.85f
     private var enable10BitHlgVideo: Boolean = false
+    private var enableXiaomiLogVideo: Boolean = false
+    private var enableLogMonitorLut: Boolean = true
+    private var enableHardwareHdr: Boolean = false
+    private var enableBurstRaw: Boolean = true
+    private var enableIdealRaw: Boolean = false
     private var enableFilmRawPhoto: Boolean = false
     private var filmRawSettings: FilmRawSettings = FilmRawSettings()
     private var portraitAperture: PortraitAperture = PortraitAperture.F2_0
@@ -196,6 +216,10 @@ class CameraController(
     @Volatile private var lastTapFocusTimeMs: Long = 0L
     @Volatile private var developingLabel: String? = null
     private var isSessionUsingHlg10: Boolean = false
+    private var isSessionUsingXiaomiLog: Boolean = false
+    private var isSessionUsingHorizonLock: Boolean = false
+    private var isSessionUsingHardwareHdr: Boolean = false
+    private var isSessionUsingIdealRaw: Boolean = false
     private var isSessionUsingFilmRaw: Boolean = false
     private var boundFilmRawPhysicalId: String? = null
     private var useFrontCamera = false
@@ -250,6 +274,8 @@ class CameraController(
     private val pendingRawResults = LinkedHashMap<Long, TotalCaptureResult>()
     private val pendingRawFrameInsertedAtMs = LinkedHashMap<Long, Long>()
     private var rawSweepRunnable: Runnable? = null
+    private var activeRawBurst: PendingRawBurst? = null
+    private var rawBurstTimeoutRunnable: Runnable? = null
 
     private var lastZoomDispatchMs = 0L
     private var zoomAnimator: ValueAnimator? = null
@@ -283,7 +309,12 @@ class CameraController(
         stabilization: VideoStabilizationMode = VideoStabilizationMode.SMOOTH,
         cinemaFrame: CinemaFrameMode = CinemaFrameMode.OFF,
         cinemaShutter: Boolean = false,
-        micMode: AudioMicMode = AudioMicMode.STANDARD
+        micMode: AudioMicMode = AudioMicMode.STANDARD,
+        enableXiaomiLog: Boolean = false,
+        enableLogMonitorLut: Boolean = true,
+        enableHardwareHdr: Boolean = false,
+        enableBurstRaw: Boolean = true,
+        enableIdealRaw: Boolean = false
     ) {
         currentLook = look
         currentCustomLut = null
@@ -291,19 +322,36 @@ class CameraController(
         renderer.setLook(look)
         currentFlash = flash
         filmRawSettings = rawSettings
+        val stabChanged = currentVideoStabilization != stabilization
         currentVideoStabilization = stabilization
         currentCinemaFrameMode = cinemaFrame
         enableCinemaShutter = cinemaShutter
         currentAudioMicMode = micMode
+        this.enableLogMonitorLut = enableLogMonitorLut
+        this.enableBurstRaw = enableBurstRaw
         renderer.setCinemaFrameMode(if (currentMode == CaptureMode.VIDEO) cinemaFrame else CinemaFrameMode.OFF)
 
         val needsSessionRebuild =
-            (currentMode == CaptureMode.VIDEO && (currentVideoQuality != videoQuality || enable10BitHlgVideo != enable10BitHlg)) ||
-            (isPhotoLikeMode() && enableFilmRawPhoto != enableFilmRaw)
+            (currentMode == CaptureMode.VIDEO && (
+                currentVideoQuality != videoQuality ||
+                enable10BitHlgVideo != enable10BitHlg ||
+                enableXiaomiLogVideo != enableXiaomiLog ||
+                this.enableHardwareHdr != enableHardwareHdr ||
+                stabChanged
+            )) ||
+            (isPhotoLikeMode() && (
+                enableFilmRawPhoto != enableFilmRaw ||
+                this.enableHardwareHdr != enableHardwareHdr ||
+                this.enableIdealRaw != enableIdealRaw
+            ))
 
         currentVideoQuality = videoQuality
         enable10BitHlgVideo = enable10BitHlg
+        enableXiaomiLogVideo = enableXiaomiLog
+        this.enableHardwareHdr = enableHardwareHdr
+        this.enableIdealRaw = enableIdealRaw
         enableFilmRawPhoto = enableFilmRaw
+        renderer.setLogMonitoringState(isSessionUsingXiaomiLog, enableLogMonitorLut)
         updateCinemaLumaMeteringFlag()
 
         if (needsSessionRebuild && captureSession != null) {
@@ -390,9 +438,14 @@ class CameraController(
     }
 
     fun setVideoStabilization(mode: VideoStabilizationMode) {
+        val prev = currentVideoStabilization
         currentVideoStabilization = mode
         if (currentMode == CaptureMode.VIDEO) {
-            cameraHandler.post { updateRepeatingRequest() }
+            if (prev == VideoStabilizationMode.HORIZON_LOCK || mode == VideoStabilizationMode.HORIZON_LOCK) {
+                reopenSession()
+            } else {
+                cameraHandler.post { updateRepeatingRequest() }
+            }
         }
     }
 
@@ -480,6 +533,37 @@ class CameraController(
         if (enableFilmRawPhoto == enabled || isRecording) return
         enableFilmRawPhoto = enabled
         if (isPhotoLikeMode()) {
+            reopenSession()
+        }
+    }
+
+    fun setEnableXiaomiLog(enabled: Boolean) {
+        if (enableXiaomiLogVideo == enabled || isRecording) return
+        enableXiaomiLogVideo = enabled
+        if (currentMode == CaptureMode.VIDEO) {
+            reopenSession()
+        }
+    }
+
+    fun setEnableLogMonitorLut(enabled: Boolean) {
+        enableLogMonitorLut = enabled
+        renderer.setLogMonitoringState(isSessionUsingXiaomiLog, enabled)
+    }
+
+    fun setEnableHardwareHdr(enabled: Boolean) {
+        if (enableHardwareHdr == enabled || isRecording) return
+        enableHardwareHdr = enabled
+        reopenSession()
+    }
+
+    fun setEnableBurstRaw(enabled: Boolean) {
+        enableBurstRaw = enabled
+    }
+
+    fun setEnableIdealRaw(enabled: Boolean) {
+        if (enableIdealRaw == enabled || isRecording) return
+        enableIdealRaw = enabled
+        if (isPhotoLikeMode() && enableFilmRawPhoto) {
             reopenSession()
         }
     }
@@ -733,21 +817,31 @@ class CameraController(
             )
 
             if (isSessionUsingFilmRaw && rawImageReader != null) {
+                if (activeRawBurst != null) return@post
                 try {
-                    val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
-                    builder.addTarget(rawImageReader!!.surface)
-                    previewInputSurface?.let { builder.addTarget(it) }
+                    val wantBurst = enableBurstRaw && currentFlash != FlashMode.ON
+                    val burstCount = when {
+                        !wantBurst -> 1
+                        (lastExposureTimeNs ?: 0L) > 125_000_000L -> 2
+                        else -> 4
+                    }
+                    val requests = List(burstCount) {
+                        device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                            addTarget(rawImageReader!!.surface)
+                            previewInputSurface?.let { addTarget(it) }
+                            set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                            set(CaptureRequest.CONTROL_ZOOM_RATIO, effectiveCamera2ZoomRatio(zoomSnapshot))
+                            set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evIndex)
+                            set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
+                            set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)
+                            runCatching { set(CaptureRequest.CONTROL_ENABLE_ZSL, false) }
+                            applyFlashToBuilder(this, isStill = true)
+                            applyVendorTagsToBuilder(this)
+                        }.build()
+                    }
 
-                    builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-                    builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-                    builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, effectiveCamera2ZoomRatio(zoomSnapshot))
-                    builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evIndex)
-                    builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
-                    builder.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)
-                    runCatching { builder.set(CaptureRequest.CONTROL_ENABLE_ZSL, false) }
-                    applyFlashToBuilder(builder, isStill = true)
-
-                    session.capture(builder.build(), object : CameraCaptureSession.CaptureCallback() {
+                    val rawCallback = object : CameraCaptureSession.CaptureCallback() {
                         override fun onCaptureCompleted(
                             session: CameraCaptureSession,
                             request: CaptureRequest,
@@ -759,8 +853,29 @@ class CameraController(
                             trimPendingRawQueues()
                             tryPairAndDispatchPendingRaw()
                         }
-                    }, cameraHandler)
+                    }
+
+                    if (burstCount > 1) {
+                        activeRawBurst = PendingRawBurst(expectedCount = burstCount)
+                        isDevelopingRaw = true
+                        developingLabel = "Capturing Burst (0/$burstCount)..."
+                        emitRuntimeInfo()
+                        val timeoutMs = if ((lastExposureTimeNs ?: 0L) > 125_000_000L) 5500L else 3200L
+                        val timeoutTask = Runnable { finalizeActiveRawBurstIfReady(force = true) }
+                        rawBurstTimeoutRunnable?.let { cameraHandler.removeCallbacks(it) }
+                        rawBurstTimeoutRunnable = timeoutTask
+                        cameraHandler.postDelayed(timeoutTask, timeoutMs)
+                        session.captureBurst(requests, rawCallback, cameraHandler)
+                    } else {
+                        session.capture(requests.first(), rawCallback, cameraHandler)
+                    }
                 } catch (e: Exception) {
+                    activeRawBurst = null
+                    rawBurstTimeoutRunnable?.let { cameraHandler.removeCallbacks(it) }
+                    rawBurstTimeoutRunnable = null
+                    isDevelopingRaw = false
+                    developingLabel = null
+                    emitRuntimeInfo()
                     Log.e(TAG, "FILM RAW capture failed", e)
                     onError("Film RAW capture failed: ${e.message}")
                 }
@@ -783,6 +898,7 @@ class CameraController(
                 runCatching { builder.set(CaptureRequest.CONTROL_ENABLE_ZSL, true) }
 
                 applyFlashToBuilder(builder, isStill = true)
+                applyVendorTagsToBuilder(builder)
 
                 session.capture(builder.build(), object : CameraCaptureSession.CaptureCallback() {
                     override fun onCaptureCompleted(
@@ -811,12 +927,12 @@ class CameraController(
     }
 
     private fun trimPendingRawQueues() {
-        while (pendingRawFrames.size > 6) {
+        while (pendingRawFrames.size > 10) {
             val oldest = pendingRawFrames.keys.first()
             pendingRawFrames.remove(oldest)
             pendingRawFrameInsertedAtMs.remove(oldest)
         }
-        while (pendingRawResults.size > 8) {
+        while (pendingRawResults.size > 12) {
             pendingRawResults.remove(pendingRawResults.keys.first())
         }
     }
@@ -841,10 +957,53 @@ class CameraController(
                 }
             }
         }
-        for ((frame, res) in matchedPairs) {
-            dispatchRawDevelopment(frame, res)
+        val burst = activeRawBurst
+        if (burst != null) {
+            for (pair in matchedPairs) {
+                burst.pairs.add(pair)
+            }
+            if (burst.pairs.size >= burst.expectedCount) {
+                finalizeActiveRawBurstIfReady(force = true)
+            } else if (matchedPairs.isNotEmpty()) {
+                developingLabel = "Capturing Burst (${burst.pairs.size}/${burst.expectedCount})..."
+                emitRuntimeInfo()
+            }
+        } else {
+            for ((frame, res) in matchedPairs) {
+                dispatchRawBurstDevelopment(listOf(frame to res))
+            }
         }
         scheduleRawOrphanSweep()
+    }
+
+    private fun finalizeActiveRawBurstIfReady(force: Boolean) {
+        val burst = activeRawBurst ?: return
+        if (!force && burst.pairs.size < burst.expectedCount) return
+        rawBurstTimeoutRunnable?.let { cameraHandler.removeCallbacks(it) }
+        rawBurstTimeoutRunnable = null
+        activeRawBurst = null
+
+        if (burst.pairs.size < burst.expectedCount && pendingRawFrames.isNotEmpty()) {
+            val keys = pendingRawFrames.keys.toList()
+            for (ts in keys) {
+                if (burst.pairs.size >= burst.expectedCount) break
+                val orphan = pendingRawFrames.remove(ts)
+                pendingRawFrameInsertedAtMs.remove(ts)
+                if (orphan != null) {
+                    val closestKey = pendingRawResults.keys.minByOrNull { abs(it - ts) }
+                    val fallbackRes = closestKey?.let { pendingRawResults.remove(it) }
+                    burst.pairs.add(orphan to fallbackRes)
+                }
+            }
+        }
+
+        if (burst.pairs.isEmpty()) {
+            isDevelopingRaw = false
+            developingLabel = null
+            emitRuntimeInfo()
+            return
+        }
+        dispatchRawBurstDevelopment(burst.pairs.toList())
     }
 
     private fun scheduleRawOrphanSweep() {
@@ -854,6 +1013,10 @@ class CameraController(
             return
         }
         val sweep = Runnable {
+            if (activeRawBurst != null) {
+                scheduleRawOrphanSweep()
+                return@Runnable
+            }
             val nowMs = SystemClock.uptimeMillis()
             val expired = pendingRawFrameInsertedAtMs.entries
                 .filter { nowMs - it.value >= 3000L }
@@ -864,7 +1027,7 @@ class CameraController(
                 if (orphan != null) {
                     val closestKey = pendingRawResults.keys.minByOrNull { abs(it - ts) }
                     val fallbackRes = closestKey?.let { pendingRawResults.remove(it) }
-                    dispatchRawDevelopment(orphan, fallbackRes)
+                    dispatchRawBurstDevelopment(listOf(orphan to fallbackRes))
                 }
             }
             scheduleRawOrphanSweep()
@@ -873,64 +1036,110 @@ class CameraController(
         cameraHandler.postDelayed(sweep, 3000L)
     }
 
-    private fun dispatchRawDevelopment(frame: PendingRawFrame, result: TotalCaptureResult?) {
+    private fun dispatchRawBurstDevelopment(pairs: List<Pair<PendingRawFrame, TotalCaptureResult?>>) {
+        if (pairs.isEmpty()) return
+        val firstFrame = pairs.first().first
+        val firstResult = pairs.first().second
         val physId = boundFilmRawPhysicalId
-            ?: result?.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
-            ?: frame.activePhysicalId
+            ?: firstResult?.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+            ?: firstFrame.activePhysicalId
         val activeChars = runCatching {
-            if (!frame.isFront && !physId.isNullOrBlank()) {
+            if (!firstFrame.isFront && !physId.isNullOrBlank()) {
                 cameraManager.getCameraCharacteristics(physId)
             } else {
                 currentCharacteristics
             }
         }.getOrNull() ?: currentCharacteristics ?: return
 
-        val effectiveResult = if (!physId.isNullOrBlank()) {
-            result?.physicalCameraTotalResults?.get(physId) ?: result
-        } else {
-            result
-        }
-
-        val baseMm = if (frame.isFront) frontBaseFocalMm else rearBaseFocalMm
-        val equivMm = (baseMm * frame.zoomRatio).roundToInt().coerceAtLeast(12)
-        val exifMeta = CaptureExifSnapshot(
-            aperture = effectiveResult?.get(CaptureResult.LENS_APERTURE) ?: lastAperture ?: fallbackApertureForLens(physId),
-            exposureTimeNs = effectiveResult?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: lastExposureTimeNs,
-            iso = effectiveResult?.get(CaptureResult.SENSOR_SENSITIVITY) ?: lastIso,
-            focalLengthMm = effectiveResult?.get(CaptureResult.LENS_FOCAL_LENGTH) ?: lastFocalLengthMm ?: fallbackFocalForLens(physId),
-            equiv35mm = equivMm,
-            zoomRatio = frame.zoomRatio,
-            evStops = evIndex / 6f,
-            activePhysicalId = physId
-        )
-
         val isPortraitShot = currentMode == CaptureMode.PORTRAIT
         val fStopForPortrait = portraitAperture.fStop
         val tapFocus = if (SystemClock.uptimeMillis() - lastTapFocusTimeMs < 12_000L) lastTapFocusPoint else null
         val nativeZoom = nativeZoomForPhysicalId(physId)
+        val isIdealRawShot = firstFrame.isIdealRaw
 
         isDevelopingRaw = true
-        developingLabel = if (isPortraitShot) "Developing Portrait..." else "Developing Film RAW..."
+        developingLabel = when {
+            pairs.size > 1 -> "Merging ${pairs.size} RAW Frames..."
+            isPortraitShot -> "Developing Portrait..."
+            else -> "Developing Film RAW..."
+        }
         emitRuntimeInfo()
 
         ioScope.launch {
             try {
+                val whiteLevel = (activeChars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: 1023)
+                    .toFloat().coerceAtLeast(255f)
+                val blackPattern = activeChars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)
+                val sensorBlackAvg = if (blackPattern != null) {
+                    (blackPattern.getOffsetForIndex(0, 0) + blackPattern.getOffsetForIndex(1, 0) +
+                        blackPattern.getOffsetForIndex(0, 1) + blackPattern.getOffsetForIndex(1, 1)) / 4f
+                } else 64f
+                val mergeBlack = if (isIdealRawShot) 0f else sensorBlackAvg
+
+                val (mergedShorts, refIndex, framesUsed) = if (pairs.size > 1) {
+                    val inputs = pairs.map { (f, r) ->
+                        val eff = if (!physId.isNullOrBlank()) r?.physicalCameraTotalResults?.get(physId) ?: r else r
+                        BurstRawFrameInput(
+                            rawShorts = f.rawShorts,
+                            width = f.width,
+                            height = f.height,
+                            rowStrideShorts = f.rowStrideShorts,
+                            iso = eff?.get(CaptureResult.SENSOR_SENSITIVITY),
+                            exposureNs = eff?.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+                        )
+                    }
+                    val mergeResult = BurstRawMerger.merge(
+                        frames = inputs,
+                        blackLevel = mergeBlack,
+                        whiteLevel = whiteLevel
+                    )
+                    Triple(mergeResult.mergedShorts, mergeResult.referenceIndex, mergeResult.framesUsed)
+                } else {
+                    Triple(firstFrame.rawShorts, 0, 1)
+                }
+
+                val refPair = pairs[refIndex.coerceIn(0, pairs.lastIndex)]
+                val refFrame = refPair.first
+                val refResult = refPair.second
+                val effectiveResult = if (!physId.isNullOrBlank()) {
+                    refResult?.physicalCameraTotalResults?.get(physId) ?: refResult
+                } else {
+                    refResult
+                }
+
+                val baseMm = if (refFrame.isFront) frontBaseFocalMm else rearBaseFocalMm
+                val equivMm = (baseMm * refFrame.zoomRatio).roundToInt().coerceAtLeast(12)
+                val exifMeta = CaptureExifSnapshot(
+                    aperture = effectiveResult?.get(CaptureResult.LENS_APERTURE) ?: lastAperture ?: fallbackApertureForLens(physId),
+                    exposureTimeNs = effectiveResult?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: lastExposureTimeNs,
+                    iso = effectiveResult?.get(CaptureResult.SENSOR_SENSITIVITY) ?: lastIso,
+                    focalLengthMm = effectiveResult?.get(CaptureResult.LENS_FOCAL_LENGTH) ?: lastFocalLengthMm ?: fallbackFocalForLens(physId),
+                    equiv35mm = equivMm,
+                    zoomRatio = refFrame.zoomRatio,
+                    evStops = evIndex / 6f,
+                    activePhysicalId = physId
+                )
+
+                developingLabel = if (isPortraitShot) "Developing Portrait..." else "Developing Film RAW..."
+                emitRuntimeInfo()
+
                 var developed = FilmRawProcessor.developRaw(
-                    rawShorts = frame.rawShorts,
-                    rawWidth = frame.width,
-                    rawHeight = frame.height,
-                    rowStrideShorts = frame.rowStrideShorts,
+                    rawShorts = mergedShorts,
+                    rawWidth = refFrame.width,
+                    rawHeight = refFrame.height,
+                    rowStrideShorts = refFrame.rowStrideShorts,
                     chars = activeChars,
                     result = effectiveResult,
-                    zoomRatio = frame.zoomRatio,
+                    zoomRatio = refFrame.zoomRatio,
                     nativeZoom = nativeZoom,
-                    rotationDegrees = frame.rotationDegrees,
-                    mirrorHorizontal = frame.isFront,
-                    settings = frame.rawSettings,
-                    look = frame.look,
-                    style = frame.style,
-                    customLut = frame.customLut,
-                    lutStrength = frame.lutStrength
+                    rotationDegrees = refFrame.rotationDegrees,
+                    mirrorHorizontal = refFrame.isFront,
+                    settings = refFrame.rawSettings,
+                    look = refFrame.look,
+                    style = refFrame.style,
+                    customLut = refFrame.customLut,
+                    lutStrength = refFrame.lutStrength,
+                    isIdealRaw = isIdealRawShot
                 )
 
                 var appliedPortraitFStop: Float? = null
@@ -944,7 +1153,11 @@ class CameraController(
                 }
 
                 val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                val suffix = if (appliedPortraitFStop != null) "PORTRAIT_FILMRAW" else "FILMRAW"
+                val suffix = when {
+                    appliedPortraitFStop != null -> "PORTRAIT_FILMRAW"
+                    framesUsed > 1 -> "FILMRAW_HDR"
+                    else -> "FILMRAW"
+                }
                 val values = ContentValues().apply {
                     put(MediaStore.MediaColumns.DISPLAY_NAME, "POTRET_${timestamp}_${suffix}.jpg")
                     put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
@@ -965,10 +1178,12 @@ class CameraController(
                     } else {
                         exifMeta
                     }
+                    val burstTag = if (framesUsed > 1) "${framesUsed}× HDR+ • " else ""
+                    val idealTag = if (isIdealRawShot) " • Ideal RAW" else ""
                     val lookLabel = if (appliedPortraitFStop != null) {
-                        "Portrait f/${"%.1f".format(appliedPortraitFStop)} • Film RAW"
+                        "Portrait f/${"%.1f".format(appliedPortraitFStop)} • ${burstTag}Film RAW$idealTag"
                     } else {
-                        "Film RAW (AgX)"
+                        "${burstTag}Film RAW (AgX)$idealTag"
                     }
                     writeFullExif(
                         uri = uri,
@@ -1079,7 +1294,11 @@ class CameraController(
                 }
                 val overrideShort = if (isDual) 1080 else null
                 val overrideLong = if (isDual) 1920 else null
-                val fileTag = if (isDual) "DUAL" else null
+                val fileTag = when {
+                    isDual -> "DUAL"
+                    isSessionUsingXiaomiLog -> "LOG10"
+                    else -> null
+                }
 
                 var spec = videoRecorder.start(
                     quality = currentVideoQuality,
@@ -1225,6 +1444,7 @@ class CameraController(
         try {
             val chars = cameraManager.getCameraCharacteristics(camId)
             currentCharacteristics = chars
+            vendorTagBinder = VendorTagBinder(chars)
 
             val zoomRange = chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
             minZoom = zoomRange?.lower ?: 1.0f
@@ -1335,8 +1555,22 @@ class CameraController(
         val supportsHlg = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES)
             ?.supportedProfiles
             ?.contains(DynamicRangeProfiles.HLG10) == true
-        val wantHlg10 = currentMode == CaptureMode.VIDEO && enable10BitHlgVideo && supportsHlg && !isDualVideo && !wantSlowMo
+        val vendorCaps = hardwareReport.vendorCapabilities
+        val wantXiaomiLog = currentMode == CaptureMode.VIDEO &&
+            enableXiaomiLogVideo &&
+            vendorCaps.supportsXiaomiLog &&
+            supportsHlg &&
+            !isDualVideo &&
+            !wantSlowMo &&
+            !useFrontCamera
+        val wantHlg10 = currentMode == CaptureMode.VIDEO &&
+            (enable10BitHlgVideo || wantXiaomiLog) &&
+            supportsHlg &&
+            !isDualVideo &&
+            !wantSlowMo
+        isSessionUsingXiaomiLog = wantXiaomiLog
         isSessionUsingHlg10 = wantHlg10
+        renderer.setLogMonitoringState(isXiaomiLog = wantXiaomiLog, enableMonitorLut = enableLogMonitorLut)
 
         val targetFilmRawPhys = if (isPhotoLikeMode() && enableFilmRawPhoto && !useFrontCamera) {
             desiredPhysicalIdForZoom(currentZoom)
@@ -1349,7 +1583,21 @@ class CameraController(
         val rawMap = rawCharsForQuery.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: map
         val rawSizes = rawMap.getOutputSizes(ImageFormat.RAW_SENSOR)?.toList() ?: emptyList()
         val wantFilmRaw = isPhotoLikeMode() && enableFilmRawPhoto && rawSizes.isNotEmpty()
+        val wantHorizonLock = currentMode == CaptureMode.VIDEO &&
+            currentVideoStabilization == VideoStabilizationMode.HORIZON_LOCK &&
+            vendorCaps.supportsHorizonLock &&
+            !isDualVideo &&
+            !useFrontCamera
+        val wantHwHdr = enableHardwareHdr && !useFrontCamera && (
+            (currentMode == CaptureMode.VIDEO && vendorCaps.supportsHardwareVideoHdr && !wantXiaomiLog && !isDualVideo && !wantSlowMo) ||
+            (isPhotoLikeMode() && !wantFilmRaw && vendorCaps.supportsHardwarePhotoHdr)
+        )
+        val wantIdealRaw = wantFilmRaw && enableIdealRaw && vendorCaps.supportsIdealRaw && !useFrontCamera
+
         isSessionUsingFilmRaw = wantFilmRaw
+        isSessionUsingHorizonLock = wantHorizonLock
+        isSessionUsingHardwareHdr = wantHwHdr
+        isSessionUsingIdealRaw = wantIdealRaw
         boundFilmRawPhysicalId = if (wantFilmRaw) targetFilmRawPhys else null
         if (boundFilmRawPhysicalId != null) {
             activePhysicalId = boundFilmRawPhysicalId
@@ -1374,9 +1622,9 @@ class CameraController(
                 .maxByOrNull { it.width * it.height }
                 ?: rawSizes.minByOrNull { it.width * it.height }
                 ?: rawSizes.first()
-            val rReader = ImageReader.newInstance(chosenRaw.width, chosenRaw.height, ImageFormat.RAW_SENSOR, 2)
+            val rReader = ImageReader.newInstance(chosenRaw.width, chosenRaw.height, ImageFormat.RAW_SENSOR, 6)
             rReader.setOnImageAvailableListener({ r ->
-                val image = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+                val image = r.acquireNextImage() ?: return@setOnImageAvailableListener
                 try {
                     val plane = image.planes[0]
                     val byteBuf = plane.buffer.order(ByteOrder.LITTLE_ENDIAN)
@@ -1405,7 +1653,8 @@ class CameraController(
                         style = currentStyle,
                         customLut = currentCustomLut,
                         lutStrength = currentLutStrength,
-                        rawSettings = filmRawSettings
+                        rawSettings = filmRawSettings,
+                        isIdealRaw = isSessionUsingIdealRaw
                     )
                     pendingRawFrames[pendingFrame.timestampNs] = pendingFrame
                     pendingRawFrameInsertedAtMs[pendingFrame.timestampNs] = SystemClock.uptimeMillis()
@@ -1488,6 +1737,35 @@ class CameraController(
                         return
                     }
                     when {
+                        wantXiaomiLog -> {
+                            Log.w(TAG, "Xiaomi Log session configure failed; falling back")
+                            enableXiaomiLogVideo = false
+                            isSessionUsingXiaomiLog = false
+                            renderer.setLogMonitoringState(false, enableLogMonitorLut)
+                            onError("10-bit Xiaomi Log not accepted for this mode")
+                            createSessionInternal()
+                        }
+                        wantIdealRaw -> {
+                            Log.w(TAG, "Ideal RAW session configure failed; falling back to standard RAW")
+                            enableIdealRaw = false
+                            isSessionUsingIdealRaw = false
+                            onError("Spectra Ideal RAW not accepted on this lens; using standard RAW")
+                            createSessionInternal()
+                        }
+                        wantHorizonLock -> {
+                            Log.w(TAG, "Horizon Lock session configure failed; falling back to Smooth")
+                            currentVideoStabilization = VideoStabilizationMode.SMOOTH
+                            isSessionUsingHorizonLock = false
+                            onError("Hardware Horizon Lock not accepted; using Smooth EIS")
+                            createSessionInternal()
+                        }
+                        wantHwHdr -> {
+                            Log.w(TAG, "Hardware HDR session configure failed; falling back")
+                            enableHardwareHdr = false
+                            isSessionUsingHardwareHdr = false
+                            onError("Hardware HDR not accepted for this mode")
+                            createSessionInternal()
+                        }
                         wantHlg10 -> {
                             Log.w(TAG, "HLG10 session configure failed; falling back to SDR")
                             enable10BitHlgVideo = false
@@ -1507,6 +1785,30 @@ class CameraController(
                 }
             }
         )
+
+        if (wantXiaomiLog || wantHorizonLock || wantHwHdr || wantIdealRaw) {
+            runCatching {
+                val template = if (currentMode == CaptureMode.VIDEO) {
+                    CameraDevice.TEMPLATE_RECORD
+                } else {
+                    CameraDevice.TEMPLATE_PREVIEW
+                }
+                val sessionParams = device.createCaptureRequest(template).apply {
+                    set(CaptureRequest.CONTROL_ZOOM_RATIO, effectiveCamera2ZoomRatio(currentZoom))
+                    if (currentMode == CaptureMode.VIDEO) {
+                        val fpsRange = when {
+                            isDualVideo -> Range(30, 30)
+                            currentVideoQuality.isSlowMo -> Range(60, 60)
+                            else -> Range(currentVideoQuality.fps, currentVideoQuality.fps)
+                        }
+                        set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
+                        applyVideoStabilization(this, chars, disableEis = isDualVideo)
+                    }
+                    applyVendorTagsToBuilder(this)
+                }.build()
+                sessionConfig.sessionParameters = sessionParams
+            }
+        }
 
         try {
             device.createCaptureSession(sessionConfig)
@@ -1571,6 +1873,7 @@ class CameraController(
             }
 
             applyFlashToBuilder(this, isStill = false)
+            applyVendorTagsToBuilder(this)
 
             if (currentMode == CaptureMode.VIDEO && isCinemaShutterLocked && enableCinemaShutter && !currentVideoQuality.isSlowMo && !isDualVideo) {
                 val fps = currentVideoQuality.fps.coerceIn(24, 60)
@@ -1610,11 +1913,11 @@ class CameraController(
                 builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
                 builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
             }
-            currentVideoStabilization == VideoStabilizationMode.SMOOTH && hasPreviewEis -> {
+            (currentVideoStabilization == VideoStabilizationMode.SMOOTH || currentVideoStabilization == VideoStabilizationMode.HORIZON_LOCK) && hasPreviewEis -> {
                 builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION)
                 builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF)
             }
-            currentVideoStabilization == VideoStabilizationMode.SMOOTH && hasVideoEis -> {
+            (currentVideoStabilization == VideoStabilizationMode.SMOOTH || currentVideoStabilization == VideoStabilizationMode.HORIZON_LOCK) && hasVideoEis -> {
                 builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON)
                 builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF)
             }
@@ -2170,10 +2473,36 @@ class CameraController(
         return transformed
     }
 
+    private fun applyVendorTagsToBuilder(builder: CaptureRequest.Builder) {
+        if (isSessionUsingXiaomiLog) {
+            vendorTagBinder.setByte(builder, XiaomiVendorTags.KEY_XIAOMI_LOG, 1)
+        }
+        if (isSessionUsingHorizonLock) {
+            vendorTagBinder.setInt(builder, XiaomiVendorTags.KEY_HORIZON_LOCK, 1)
+            vendorTagBinder.setInt(builder, XiaomiVendorTags.KEY_EIS_MODE, 1)
+        }
+        if (isSessionUsingHardwareHdr) {
+            if (currentMode == CaptureMode.VIDEO) {
+                vendorTagBinder.setInt(builder, XiaomiVendorTags.KEY_VIDEO_HDR, 1)
+            } else {
+                vendorTagBinder.setInt(builder, XiaomiVendorTags.KEY_SHDR, 1)
+                vendorTagBinder.setInt(builder, XiaomiVendorTags.KEY_AUTO_HDR, 1)
+                vendorTagBinder.setInt(builder, XiaomiVendorTags.KEY_HDR_MODE, 1)
+                vendorTagBinder.setInt(builder, XiaomiVendorTags.KEY_DCG_HDR, 1)
+            }
+        }
+        if (isSessionUsingIdealRaw) {
+            vendorTagBinder.setByte(builder, XiaomiVendorTags.KEY_IDEAL_RAW, 1)
+        }
+    }
+
     private fun closeSessionInternal() {
         sessionGeneration++
         rawSweepRunnable?.let { cameraHandler.removeCallbacks(it) }
         rawSweepRunnable = null
+        rawBurstTimeoutRunnable?.let { cameraHandler.removeCallbacks(it) }
+        rawBurstTimeoutRunnable = null
+        activeRawBurst = null
         pendingRawFrames.clear()
         pendingRawResults.clear()
         pendingRawFrameInsertedAtMs.clear()
@@ -2209,6 +2538,10 @@ class CameraController(
                 isRecording = isRecording,
                 isRecordingPaused = isRecordingPaused,
                 is10BitHlgActive = isSessionUsingHlg10,
+                isXiaomiLogActive = isSessionUsingXiaomiLog,
+                isHorizonLockActive = isSessionUsingHorizonLock,
+                isHardwareHdrActive = isSessionUsingHardwareHdr,
+                isIdealRawActive = isSessionUsingIdealRaw,
                 isFilmRawActive = isSessionUsingFilmRaw,
                 isDevelopingFilmRaw = isDevelopingRaw,
                 developingLabel = developingLabel,

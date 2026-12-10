@@ -46,6 +46,7 @@ enum class VideoQuality(
 
 enum class VideoStabilizationMode(val label: String, val subtitle: String) {
     SMOOTH("Smooth", "EIS + Optical stabilization"),
+    HORIZON_LOCK("Horizon Lock", "Hardware EIS + level horizon"),
     OPTICAL("Optical", "Zero-crop OIS for clean pans"),
     OFF("Off", "Best for tripod shots")
 }
