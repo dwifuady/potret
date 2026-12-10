@@ -279,9 +279,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             val savedHlg10 = prefs[keyHlg10] ?: false
             val savedXiaomiLog = (prefs[keyXiaomiLog] ?: false) && hardwareReport.vendorCapabilities.supportsXiaomiLog
             val savedLogMonitorLut = prefs[keyLogMonitorLut] ?: true
-            val defaultHwHdr = hardwareReport.vendorCapabilities.supportsHardwareVideoHdr ||
-                hardwareReport.vendorCapabilities.supportsHardwarePhotoHdr
-            val savedHardwareHdr = (prefs[keyHardwareHdr] ?: defaultHwHdr) && defaultHwHdr
+            val savedHardwareHdr = (prefs[keyHardwareHdr] ?: false) &&
+                hardwareReport.vendorCapabilities.supportsHardwareVideoHdr
             val savedBurstRaw = prefs[keyBurstRaw] ?: true
             val savedIdealRaw = (prefs[keyIdealRaw] ?: false) && hardwareReport.vendorCapabilities.supportsIdealRaw
             val savedFilmRaw = prefs[keyFilmRaw] ?: false
@@ -762,11 +761,27 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun toggleHardwareHdr() {
         if (_uiState.value.runtime.isRecording) return
         val next = !_uiState.value.enableHardwareHdr
-        _uiState.update { it.copy(enableHardwareHdr = next) }
+        _uiState.update {
+            it.copy(
+                enableHardwareHdr = next,
+                enable10BitHlg = if (next) true else it.enable10BitHlg,
+                enableXiaomiLog = if (next) false else it.enableXiaomiLog
+            )
+        }
+        if (next) {
+            cameraController.setEnableXiaomiLog(false)
+            cameraController.setEnable10BitHlg(true)
+        }
         cameraController.setEnableHardwareHdr(next)
-        showToast(if (next) "Hardware HDR (Spectra) enabled" else "Hardware HDR disabled")
+        showToast(if (next) "Hardware Video HDR (10-bit HLG10) enabled" else "Hardware Video HDR disabled")
         viewModelScope.launch {
-            appContext.potretPrefs.edit { it[keyHardwareHdr] = next }
+            appContext.potretPrefs.edit {
+                it[keyHardwareHdr] = next
+                if (next) {
+                    it[keyHlg10] = true
+                    it[keyXiaomiLog] = false
+                }
+            }
         }
     }
 

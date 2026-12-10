@@ -1286,6 +1286,10 @@ fun CameraScreen(
                     onToggleBurstRaw = { viewModel.toggleBurstRaw() },
                     onToggleIdealRaw = { viewModel.toggleIdealRaw() },
                     onUpdateFilmRawSettings = { h, g -> viewModel.updateFilmRawSettings(h, g) },
+                    isDepthModelReady = state.isDepthModelReady,
+                    isDownloadingDepthModel = state.isDownloadingDepthModel,
+                    depthDownloadProgress = state.depthDownloadProgress,
+                    onDownloadDepthModel = { viewModel.downloadDepthModel() },
                     appUpdate = state.appUpdate,
                     onCheckUpdates = { viewModel.checkForAppUpdates(manual = true) },
                     onInstallUpdate = { viewModel.downloadAndInstallUpdate() },
@@ -2148,6 +2152,10 @@ private fun SettingsAndHardwareSheet(
     onToggleBurstRaw: () -> Unit,
     onToggleIdealRaw: () -> Unit,
     onUpdateFilmRawSettings: (Float, Float) -> Unit,
+    isDepthModelReady: Boolean,
+    isDownloadingDepthModel: Boolean,
+    depthDownloadProgress: Float,
+    onDownloadDepthModel: () -> Unit,
     appUpdate: AppUpdateUiState,
     onCheckUpdates: () -> Unit,
     onInstallUpdate: () -> Unit,
@@ -2301,7 +2309,7 @@ private fun SettingsAndHardwareSheet(
             }
         }
 
-        if (report.vendorCapabilities.supportsHardwareVideoHdr || report.vendorCapabilities.supportsHardwarePhotoHdr) {
+        if (report.vendorCapabilities.supportsHardwareVideoHdr && supports10Bit) {
             Spacer(modifier = Modifier.height(12.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -2309,8 +2317,8 @@ private fun SettingsAndHardwareSheet(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("Hardware HDR (Spectra ISP)", color = PotretColors.WarmWhite, fontSize = 15.sp, fontWeight = FontWeight.Medium)
-                    Text("Hardware Video HDR & Photo SHDR/DCG highlight recovery", color = PotretColors.MutedText, fontSize = 12.sp)
+                    Text("Hardware Video HDR (10-Bit)", color = PotretColors.WarmWhite, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                    Text("Spectra ISP video HDR on 10-bit HLG10 streams", color = PotretColors.MutedText, fontSize = 12.sp)
                 }
                 Switch(
                     checked = enableHardwareHdr,
@@ -2320,6 +2328,55 @@ private fun SettingsAndHardwareSheet(
                         checkedTrackColor = PotretColors.FocusGold
                     )
                 )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(PotretColors.Obsidian)
+                .border(1.dp, PotretColors.PillBorder, RoundedCornerShape(14.dp))
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Portrait Depth AI", color = PotretColors.WarmWhite, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                Text(
+                    text = when {
+                        isDepthModelReady -> "Installed • Active in Portrait mode & Gallery Depth Studio"
+                        isDownloadingDepthModel -> "Downloading Depth Anything V2... ${(depthDownloadProgress * 100).toInt()}%"
+                        else -> "Not downloaded (~25 MB on-device bokeh model)"
+                    },
+                    color = PotretColors.MutedText,
+                    fontSize = 11.sp
+                )
+            }
+            if (isDepthModelReady) {
+                Text(
+                    text = "READY",
+                    color = PotretColors.FocusGold,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold
+                )
+            } else if (!isDownloadingDepthModel) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(PotretColors.FocusGold)
+                        .clickable(onClick = onDownloadDepthModel)
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = "Download",
+                        color = PotretColors.Obsidian,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
         }
 

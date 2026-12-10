@@ -1588,10 +1588,14 @@ class CameraController(
             vendorCaps.supportsHorizonLock &&
             !isDualVideo &&
             !useFrontCamera
-        val wantHwHdr = enableHardwareHdr && !useFrontCamera && (
-            (currentMode == CaptureMode.VIDEO && vendorCaps.supportsHardwareVideoHdr && !wantXiaomiLog && !isDualVideo && !wantSlowMo) ||
-            (isPhotoLikeMode() && !wantFilmRaw && vendorCaps.supportsHardwarePhotoHdr)
-        )
+        val wantHwHdr = enableHardwareHdr &&
+            !useFrontCamera &&
+            currentMode == CaptureMode.VIDEO &&
+            wantHlg10 &&
+            !wantXiaomiLog &&
+            !isDualVideo &&
+            !wantSlowMo &&
+            vendorCaps.supportsHardwareVideoHdr
         val wantIdealRaw = wantFilmRaw && enableIdealRaw && vendorCaps.supportsIdealRaw && !useFrontCamera
 
         isSessionUsingFilmRaw = wantFilmRaw
@@ -2481,15 +2485,8 @@ class CameraController(
             vendorTagBinder.setInt(builder, XiaomiVendorTags.KEY_HORIZON_LOCK, 1)
             vendorTagBinder.setInt(builder, XiaomiVendorTags.KEY_EIS_MODE, 1)
         }
-        if (isSessionUsingHardwareHdr) {
-            if (currentMode == CaptureMode.VIDEO) {
-                vendorTagBinder.setInt(builder, XiaomiVendorTags.KEY_VIDEO_HDR, 1)
-            } else {
-                vendorTagBinder.setInt(builder, XiaomiVendorTags.KEY_SHDR, 1)
-                vendorTagBinder.setInt(builder, XiaomiVendorTags.KEY_AUTO_HDR, 1)
-                vendorTagBinder.setInt(builder, XiaomiVendorTags.KEY_HDR_MODE, 1)
-                vendorTagBinder.setInt(builder, XiaomiVendorTags.KEY_DCG_HDR, 1)
-            }
+        if (isSessionUsingHardwareHdr && currentMode == CaptureMode.VIDEO) {
+            vendorTagBinder.setInt(builder, XiaomiVendorTags.KEY_VIDEO_HDR, 1)
         }
         if (isSessionUsingIdealRaw) {
             vendorTagBinder.setByte(builder, XiaomiVendorTags.KEY_IDEAL_RAW, 1)
