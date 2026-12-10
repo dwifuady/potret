@@ -12,6 +12,14 @@ import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 @Serializable
+enum class LensRole {
+    ULTRAWIDE,
+    MAIN,
+    TELEPHOTO,
+    FRONT
+}
+
+@Serializable
 data class LensPreset(
     val label: String,
     val focalMm: Int,
@@ -27,7 +35,9 @@ data class CameraSpec(
     val hardwareLevel: String,
     val physicalIds: List<String>,
     val focalLengthsMm: List<Float>,
+    val apertures: List<Float> = emptyList(),
     val equiv35mm: Int?,
+    val lensRole: LensRole = LensRole.MAIN,
     val minZoomRatio: Float,
     val maxZoomRatio: Float,
     val dynamicRangeProfiles: List<String>,
@@ -165,6 +175,9 @@ object CameraHardwareProbe {
         val focalLengths = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
             ?.toList()
             ?: emptyList()
+        val apertures = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)
+            ?.toList()
+            ?: emptyList()
 
         val sensorSize = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
         val equiv35mm = if (sensorSize != null && focalLengths.isNotEmpty() && sensorSize.width > 0f && sensorSize.height > 0f) {
@@ -172,6 +185,12 @@ object CameraHardwareProbe {
             ((focalLengths.first() * 43.2666) / diag).roundToInt()
         } else {
             null
+        }
+        val lensRole = when {
+            facing == "FRONT" -> LensRole.FRONT
+            (equiv35mm ?: 24) < 19 -> LensRole.ULTRAWIDE
+            (equiv35mm ?: 24) >= 45 -> LensRole.TELEPHOTO
+            else -> LensRole.MAIN
         }
 
         val zoomRange = chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
@@ -257,7 +276,9 @@ object CameraHardwareProbe {
             hardwareLevel = level,
             physicalIds = physicalIds,
             focalLengthsMm = focalLengths,
+            apertures = apertures,
             equiv35mm = equiv35mm,
+            lensRole = lensRole,
             minZoomRatio = minZoom,
             maxZoomRatio = maxZoom,
             dynamicRangeProfiles = drProfiles,
@@ -276,28 +297,31 @@ object CameraHardwareProbe {
     private fun buildLensPresets(backSpec: CameraSpec?, allSpecs: List<CameraSpec>): List<LensPreset> {
         val minZoom = backSpec?.minZoomRatio ?: 1.0f
         val maxZoom = backSpec?.maxZoomRatio ?: 10.0f
-        val baseFocal = 23
+        val physMain = allSpecs.firstOrNull { it.isPhysicalOnly && it.facing == "BACK" && it.lensRole == LensRole.MAIN }
+        val baseFocal = physMain?.equiv35mm ?: backSpec?.equiv35mm ?: 23
 
         val list = mutableListOf<LensPreset>()
         if (minZoom <= 0.7f) {
+            val uwSpec = allSpecs.firstOrNull { it.isPhysicalOnly && it.facing == "BACK" && it.lensRole == LensRole.ULTRAWIDE }
             val uwZoom = minZoom.coerceAtLeast(0.6f)
-            list.add(LensPreset(label = "0.6x", focalMm = 14, zoomRatio = uwZoom))
+            val uwFocal = uwSpec?.equiv35mm ?: (baseFocal * uwZoom).roundToInt()
+            list.add(LensPreset(label = "0.6x", focalMm = uwFocal, zoomRatio = uwZoom, physicalCameraId = uwSpec?.id))
         }
-        list.add(LensPreset(label = "1x", focalMm = baseFocal, zoomRatio = 1.0f))
+        list.add(LensPreset(label = "1x", focalMm = baseFocal, zoomRatio = 1.0f, physicalCameraId = physMain?.id))
 
-        val physTeles = allSpecs.filter { it.isPhysicalOnly && (it.equiv35mm ?: 0) >= 48 }
-        val teleMm = physTeles.firstOrNull()?.equiv35mm ?: 60
+        val teleSpec = allSpecs.firstOrNull { it.isPhysicalOnly && it.facing == "BACK" && it.lensRole == LensRole.TELEPHOTO }
+        val teleMm = teleSpec?.equiv35mm ?: (baseFocal * 2.6f).roundToInt()
         val teleRatio = ((teleMm.toFloat() / baseFocal.toFloat()) * 10f).roundToInt() / 10f
         val clampedTele = teleRatio.coerceIn(2.0f, 3.2f)
 
         if (maxZoom >= clampedTele) {
-            list.add(LensPreset(label = "${clampedTele}x", focalMm = teleMm, zoomRatio = clampedTele))
+            list.add(LensPreset(label = "${clampedTele}x", focalMm = teleMm, zoomRatio = clampedTele, physicalCameraId = teleSpec?.id))
         } else if (maxZoom >= 2.0f) {
-            list.add(LensPreset(label = "2x", focalMm = 46, zoomRatio = 2.0f))
+            list.add(LensPreset(label = "2x", focalMm = baseFocal * 2, zoomRatio = 2.0f))
         }
 
         if (maxZoom >= 5.0f) {
-            list.add(LensPreset(label = "5x", focalMm = baseFocal * 5, zoomRatio = 5.0f))
+            list.add(LensPreset(label = "5x", focalMm = baseFocal * 5, zoomRatio = 5.0f, physicalCameraId = teleSpec?.id))
         }
 
         return list

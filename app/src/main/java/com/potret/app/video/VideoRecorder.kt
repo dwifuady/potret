@@ -74,6 +74,7 @@ data class RecorderSurfaceSpec(
     val width: Int,
     val height: Int,
     val rotationDeg: Float,
+    val orientationHint: Int,
     val is10BitHlg: Boolean
 )
 
@@ -223,6 +224,7 @@ class VideoRecorder(private val context: Context) {
             width = encW,
             height = encH,
             rotationDeg = glRotationDeg,
+            orientationHint = orientationHint,
             is10BitHlg = useHlg10
         )
     }

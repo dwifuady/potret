@@ -109,6 +109,7 @@ import com.potret.app.coach.LevelState
 import com.potret.app.coach.SmartFrameSuggestion
 import com.potret.app.color.ColorLook
 import com.potret.app.color.StyleAdjustment
+import com.potret.app.gl.ViewfinderGeometry
 import com.potret.app.hardware.LensPreset
 import com.potret.app.ui.theme.PotretColors
 import com.potret.app.video.AudioMicMode
@@ -222,9 +223,16 @@ fun CameraScreen(
             .fillMaxSize()
             .background(PotretColors.Obsidian)
     ) {
-        val isOpenGateVideo = state.mode == CaptureMode.VIDEO && state.videoQuality.isOpenGate && state.dualViewLayout == DualViewLayout.OFF
-        val isFull9x16Video = state.mode == CaptureMode.VIDEO && !isOpenGateVideo
-        val viewfinderAspect = if (isFull9x16Video) 9f / 16f else 3f / 4f
+        val isFull9x16Video = ViewfinderGeometry.isFull9x16Video(
+            mode = state.mode,
+            isOpenGate = state.videoQuality.isOpenGate,
+            dualViewLayout = state.dualViewLayout
+        )
+        val viewfinderAspect = ViewfinderGeometry.viewfinderAspectRatio(
+            mode = state.mode,
+            isOpenGate = state.videoQuality.isOpenGate,
+            dualViewLayout = state.dualViewLayout
+        )
         val viewfinderTopBias = if (isFull9x16Video) 0.dp else 72.dp
         Box(
             modifier = Modifier
@@ -255,10 +263,16 @@ fun CameraScreen(
                             val nx = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
                             val ny = (offset.y / size.height.toFloat()).coerceIn(0f, 1f)
                             val stNow = viewModel.uiState.value
-                            if (stNow.mode == CaptureMode.VIDEO && stNow.dualViewLayout == DualViewLayout.PIP && nx > 0.62f && ny < 0.46f) {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                viewModel.toggleDualViewSwap()
-                                return@detectTapGestures
+                            if (stNow.mode == CaptureMode.VIDEO && stNow.dualViewLayout == DualViewLayout.PIP) {
+                                val pipRect = ViewfinderGeometry.pipNormalizedPreviewRect(
+                                    viewfinderWidth = size.width.toFloat(),
+                                    viewfinderHeight = size.height.toFloat()
+                                )
+                                if (pipRect.contains(nx, ny)) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    viewModel.toggleDualViewSwap()
+                                    return@detectTapGestures
+                                }
                             }
                             focusPoint = offset
                             focusTick++
@@ -1823,20 +1837,24 @@ private fun StereoAudioMeter(
 @Composable
 private fun CinemaGuidesOverlay(deviceRotationDeg: Int) {
     Canvas(modifier = Modifier.fillMaxSize()) {
-        val isLandscapeHold = deviceRotationDeg == 90 || deviceRotationDeg == 270
+        val (barX, barY) = ViewfinderGeometry.cinemaBarInsets(
+            isPreviewSurface = true,
+            targetWidth = size.width,
+            targetHeight = size.height,
+            deviceRotationDeg = deviceRotationDeg
+        )
         val maskColor = Color.Black.copy(alpha = 0.42f)
         val lineColor = PotretColors.FocusGold.copy(alpha = 0.55f)
         val stroke = 1.dp.toPx()
 
-        if (isLandscapeHold) {
-            val activeShort = size.height / 2.39f
-            val barW = ((size.width - activeShort) * 0.5f).coerceIn(size.width * 0.08f, size.width * 0.28f)
+        if (barX > 0.001f) {
+            val barW = size.width * barX
             drawRect(maskColor, Offset.Zero, androidx.compose.ui.geometry.Size(barW, size.height))
             drawRect(maskColor, Offset(size.width - barW, 0f), androidx.compose.ui.geometry.Size(barW, size.height))
             drawLine(lineColor, Offset(barW, 0f), Offset(barW, size.height), stroke)
             drawLine(lineColor, Offset(size.width - barW, 0f), Offset(size.width - barW, size.height), stroke)
-        } else {
-            val barH = size.height * 0.128f
+        } else if (barY > 0.001f) {
+            val barH = size.height * barY
             drawRect(maskColor, Offset.Zero, androidx.compose.ui.geometry.Size(size.width, barH))
             drawRect(maskColor, Offset(0f, size.height - barH), androidx.compose.ui.geometry.Size(size.width, barH))
             drawLine(lineColor, Offset(0f, barH), Offset(size.width, barH), stroke)

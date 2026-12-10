@@ -18,6 +18,7 @@ import android.view.Surface
 import com.potret.app.color.ColorLook
 import com.potret.app.color.CubeLut
 import com.potret.app.color.StyleAdjustment
+import com.potret.app.hardware.LensRole
 import com.potret.app.video.CinemaFrameMode
 import com.potret.app.video.DualViewLayout
 import java.nio.ByteBuffer
@@ -56,6 +57,7 @@ private class ShaderProgram(val id: Int) {
     val uCornerRadiusLoc = GLES30.glGetUniformLocation(id, "uCornerRadius")
     val uCinemaBarXLoc = GLES30.glGetUniformLocation(id, "uCinemaBarX")
     val uCinemaBarYLoc = GLES30.glGetUniformLocation(id, "uCinemaBarY")
+    val uBypassGradingLoc = GLES30.glGetUniformLocation(id, "uBypassGrading")
 }
 
 class GlCameraRenderer(
@@ -264,14 +266,17 @@ class GlCameraRenderer(
         }
     }
 
-    fun setActivePhysicalLens(physicalId: String?) {
-        when (physicalId) {
-            "3" -> {
+    fun supportsTrue10BitEgl(): Boolean =
+        eglConfig10Bit != null && eglContext10Bit != EGL14.EGL_NO_CONTEXT
+
+    fun setActiveLensRole(role: LensRole) {
+        when (role) {
+            LensRole.ULTRAWIDE -> {
                 targetLensWarmth = 0.014f
                 targetLensTint = 0.004f
                 targetLensSat = 0.98f
             }
-            "4" -> {
+            LensRole.TELEPHOTO -> {
                 targetLensWarmth = -0.008f
                 targetLensTint = -0.003f
                 targetLensSat = 1.03f
@@ -375,16 +380,16 @@ class GlCameraRenderer(
                     }
                 }
 
-                if (!success) {
-                    val surf8 = createEncoderWindowSurface(eglConfig!!, encoderSurface, useHlgColorspace = prefer10Bit)
+                if (!success && !prefer10Bit) {
+                    val surf8 = createEncoderWindowSurface(eglConfig!!, encoderSurface, useHlgColorspace = false)
                     if (surf8 != EGL14.EGL_NO_SURFACE && EGL14.eglMakeCurrent(eglDisplay, surf8, surf8, eglContext)) {
                         encoderEglSurface = surf8
                         activeEncoderContext = eglContext
                         activeEncoderProgram = previewProgram
                         success = true
-                        Log.i(TAG, "Encoder surface bound on main EGLContext (prefer10Bit=$prefer10Bit)")
+                        Log.i(TAG, "Encoder surface bound on 8-bit SDR EGLContext")
                     } else {
-                        Log.e(TAG, "Fallback encoder eglMakeCurrent failed: 0x${Integer.toHexString(EGL14.eglGetError())}")
+                        Log.e(TAG, "8-bit encoder eglMakeCurrent failed: 0x${Integer.toHexString(EGL14.eglGetError())}")
                         if (surf8 != EGL14.EGL_NO_SURFACE) {
                             EGL14.eglDestroySurface(eglDisplay, surf8)
                         }
@@ -737,7 +742,8 @@ class GlCameraRenderer(
                                 flipY = false,
                                 cornerRadius = 0f,
                                 cinemaBarX = 0f,
-                                cinemaBarY = 0f
+                                cinemaBarY = 0f,
+                                bypassGrading = true
                             )
                             buf.position(0)
                             GLES30.glReadPixels(0, 0, SALIENCY_W, SALIENCY_H, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, buf)
@@ -909,21 +915,15 @@ class GlCameraRenderer(
         val layout = dualViewLayout
         val showDual = layout != DualViewLayout.OFF && hasSecondaryFrame
 
-        var barX = 0f
-        var barY = 0f
-        if (applyCinemaBars && !showDual) {
-            val isLandscapePreview = isPreviewSurface && (previewDeviceRotationDeg == 90 || previewDeviceRotationDeg == 270)
-            if (isLandscapePreview) {
-                val longSide = targetHeight.toFloat()
-                val shortSide = targetWidth.toFloat()
-                val activeShort = longSide / 2.39f
-                barX = (((shortSide - activeShort) / shortSide) * 0.5f).coerceIn(0.08f, 0.28f)
-            } else if (targetWidth > targetHeight) {
-                val activeH = targetWidth.toFloat() / 2.39f
-                barY = (((targetHeight - activeH) / targetHeight) * 0.5f).coerceIn(0.08f, 0.30f)
-            } else {
-                barY = 0.128f
-            }
+        val (barX, barY) = if (applyCinemaBars && !showDual) {
+            ViewfinderGeometry.cinemaBarInsets(
+                isPreviewSurface = isPreviewSurface,
+                targetWidth = targetWidth.toFloat(),
+                targetHeight = targetHeight.toFloat(),
+                deviceRotationDeg = previewDeviceRotationDeg
+            )
+        } else {
+            0f to 0f
         }
 
         if (!showDual) {
@@ -979,25 +979,7 @@ class GlCameraRenderer(
                 cinemaBarY = 0f
             )
 
-            val isLandscapeTarget = targetWidth > targetHeight
-            val pipW: Int
-            val pipH: Int
-            val pipX: Int
-            val pipY: Int
-            if (isLandscapeTarget) {
-                pipH = (targetHeight * 0.34f).roundToInt().coerceAtLeast(120)
-                pipW = (pipH * 4f / 3f).roundToInt()
-                val margin = (targetHeight * 0.05f).roundToInt()
-                pipX = targetWidth - pipW - margin
-                pipY = if (flipY) margin else targetHeight - pipH - margin
-            } else {
-                pipW = (targetWidth * 0.31f).roundToInt().coerceAtLeast(120)
-                pipH = (pipW * 4f / 3f).roundToInt()
-                val marginX = (targetWidth * 0.045f).roundToInt()
-                val topInset = (targetHeight * 0.14f).roundToInt()
-                pipX = targetWidth - pipW - marginX
-                pipY = if (flipY) topInset else targetHeight - pipH - topInset
-            }
+            val pip = ViewfinderGeometry.pipGlViewport(targetWidth, targetHeight, flipY)
 
             GLES30.glEnable(GLES30.GL_BLEND)
             GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
@@ -1008,10 +990,10 @@ class GlCameraRenderer(
                 bufW = subW,
                 bufH = subH,
                 bufOrient = subOrient,
-                vpX = pipX,
-                vpY = pipY,
-                vpW = pipW,
-                vpH = pipH,
+                vpX = pip.x,
+                vpY = pip.y,
+                vpW = pip.width,
+                vpH = pip.height,
                 rotationDeg = rotationDeg,
                 flipY = flipY,
                 cornerRadius = 0.11f,
@@ -1067,7 +1049,8 @@ class GlCameraRenderer(
         flipY: Boolean,
         cornerRadius: Float,
         cinemaBarX: Float,
-        cinemaBarY: Float
+        cinemaBarY: Float,
+        bypassGrading: Boolean = false
     ) {
         GLES30.glViewport(vpX, vpY, vpW, vpH)
 
@@ -1129,6 +1112,7 @@ class GlCameraRenderer(
         GLES30.glUniform1f(prog.uCornerRadiusLoc, cornerRadius)
         GLES30.glUniform1f(prog.uCinemaBarXLoc, cinemaBarX)
         GLES30.glUniform1f(prog.uCinemaBarYLoc, cinemaBarY)
+        GLES30.glUniform1i(prog.uBypassGradingLoc, if (bypassGrading) 1 else 0)
 
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, texId)
@@ -1255,6 +1239,7 @@ uniform float uStyleWarmth;
 uniform float uCornerRadius;
 uniform float uCinemaBarX;
 uniform float uCinemaBarY;
+uniform int uBypassGrading;
 
 out vec4 fragColor;
 
@@ -1293,6 +1278,11 @@ void main() {
     }
 
     vec3 raw = texture(sTexture, vTexCoord).rgb;
+
+    if (uBypassGrading == 1) {
+        fragColor = vec4(clamp(raw, 0.0, 1.0), 1.0);
+        return;
+    }
 
     if (uUseLut == 1) {
         vec3 mapped = texture(sLutTexture, clamp(raw, 0.0, 1.0)).rgb;

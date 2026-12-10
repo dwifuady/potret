@@ -12,6 +12,8 @@ import android.util.Rational
 import com.potret.app.color.ColorLook
 import com.potret.app.color.CubeLut
 import com.potret.app.color.StyleAdjustment
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.ln
@@ -35,7 +37,7 @@ object FilmRawProcessor {
         chars: CameraCharacteristics,
         result: TotalCaptureResult?,
         zoomRatio: Float,
-        activePhysicalId: String?,
+        nativeZoom: Float,
         rotationDegrees: Int,
         mirrorHorizontal: Boolean,
         settings: FilmRawSettings,
@@ -61,12 +63,7 @@ object FilmRawProcessor {
             else -> intArrayOf(0, 0, 1, 1)
         }
 
-        val nativeZoom = when (activePhysicalId) {
-            "3" -> 0.6f
-            "4" -> 2.6f
-            else -> 1.0f
-        }
-        val digitalZoom = (zoomRatio / nativeZoom).coerceIn(1.0f, 8.0f)
+        val digitalZoom = (zoomRatio / nativeZoom.coerceAtLeast(0.5f)).coerceIn(1.0f, 8.0f)
         val cropW = (((rawWidth / digitalZoom).toInt()) and 0xFFFE).coerceIn(64, rawWidth)
         val cropH = (((rawHeight / digitalZoom).toInt()) and 0xFFFE).coerceIn(64, rawHeight)
         val cropX = (((rawWidth - cropW) / 2) and 0xFFFE).coerceAtLeast(0)
@@ -208,10 +205,6 @@ object FilmRawProcessor {
             FloatArray(dn) { i -> (tight[i] * 0.65f + wide[i] * 0.35f) * gain }
         } else null
 
-        val bitmap = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
-        val stripRows = 64
-        val stripPixels = IntArray(outW * stripRows)
-
         val warmthShift = look.warmth + style.warmth * 0.08f
         val warmRMul = if (abs(warmthShift) > 0.001f) 1f + warmthShift * 1.4f else 1f
         val warmBMul = if (abs(warmthShift) > 0.001f) 1f - warmthShift * 1.25f else 1f
@@ -220,182 +213,253 @@ object FilmRawProcessor {
         val vigStrength = if (look.vignette > 0.01f) look.vignette * 0.75f else 0.08f
         val grainAmp = settings.grainStrength * 0.055f
 
+        val gpuBitmap = FilmRawGpuProcessor.render(
+            FilmRawGpuParams(
+                rawShorts = rawShorts,
+                rawWidth = rawWidth,
+                rawHeight = rawHeight,
+                rowStrideShorts = rowStrideShorts,
+                cfa = cfa,
+                rRow = rRow,
+                rCol = rCol,
+                bRow = bRow,
+                bCol = bCol,
+                blackLevels = blackLevels,
+                invRanges = invRanges,
+                cropX = cropX,
+                cropY = cropY,
+                outW = cropW,
+                outH = cropH,
+                use2x2Binning = false,
+                shGains = shGains,
+                shCols = shCols,
+                shRows = shRows,
+                wbGains = wb,
+                camToLinearSrgb = camToLinearSrgb,
+                totalExposure = totalExposure,
+                scaledBlackFloor = scaledBlackFloor,
+                haloMap = haloMap,
+                haloW = dw,
+                haloH = dh,
+                warmRMul = warmRMul,
+                warmBMul = warmBMul,
+                contrastBoost = contrastBoost,
+                isMono = isMono,
+                vigStrength = vigStrength,
+                grainAmp = grainAmp,
+                customLut = customLut,
+                lutStrength = lutStrength,
+                rotationDegrees = rotationDegrees,
+                mirrorHorizontal = mirrorHorizontal
+            )
+        )
+        if (gpuBitmap != null) {
+            Log.i(TAG, "Developed Film RAW (GPU) ${rawWidth}x${rawHeight} -> ${gpuBitmap.width}x${gpuBitmap.height} in ${System.currentTimeMillis() - t0}ms")
+            return gpuBitmap
+        }
+
+        val bitmap = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
         val invOutW = 1f / max(1, outW - 1)
         val invOutH = 1f / max(1, outH - 1)
         val haloScaleX = (dw - 1).toFloat() / max(1, outW - 1)
         val haloScaleY = (dh - 1).toFloat() / max(1, outH - 1)
 
-        val agxOut = FloatArray(3)
-        var rng = 0x9E3779B9.toInt()
+        val workerCount = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
+        val rowsPerWorker = (outH + workerCount - 1) / workerCount
+        val pool = Executors.newFixedThreadPool(workerCount)
+        val latch = CountDownLatch(workerCount)
+        val bitmapLock = Any()
 
-        val ringW = cropW + 4
-        val bayerRing = Array(5) { FloatArray(ringW) }
-        var ringFilledUpTo = -999
+        try {
+            for (wIdx in 0 until workerCount) {
+                val yFrom = wIdx * rowsPerWorker
+                val yTo = min(outH, yFrom + rowsPerWorker)
+                pool.execute {
+                    try {
+                        if (yFrom < yTo) {
+                            val stripRows = 64
+                            val stripPixels = IntArray(outW * stripRows)
+                            val agxOut = FloatArray(3)
+                            var rng = (0x9E3779B9.toInt() xor (wIdx * 0x45D9F3B))
+                            val ringW = cropW + 4
+                            val bayerRing = Array(5) { FloatArray(ringW) }
+                            var ringFilledUpTo = -999
 
-        fun fillBayerRow(targetSy: Int, dst: FloatArray) {
-            val cy = targetSy.coerceIn(0, rawHeight - 1)
-            for (rx in 0 until ringW) {
-                dst[rx] = sampleBayer(cropX + rx - 2, cy)
-            }
-        }
+                            fun fillBayerRow(targetSy: Int, dst: FloatArray) {
+                                val cy = targetSy.coerceIn(0, rawHeight - 1)
+                                for (rx in 0 until ringW) {
+                                    dst[rx] = sampleBayer(cropX + rx - 2, cy)
+                                }
+                            }
 
-        var yStart = 0
-        while (yStart < outH) {
-            val hChunk = min(stripRows, outH - yStart)
+                            var yStart = yFrom
+                            while (yStart < yTo) {
+                                val hChunk = min(stripRows, yTo - yStart)
+                                for (ly in 0 until hChunk) {
+                                    val y = yStart + ly
+                                    val dy = (y * invOutH) - 0.5f
+                                    val dy2 = dy * dy
+                                    val stripRowOff = ly * outW
 
-            for (ly in 0 until hChunk) {
-                val y = yStart + ly
-                val dy = (y * invOutH) - 0.5f
-                val dy2 = dy * dy
-                val stripRowOff = ly * outW
+                                    val hy = y * haloScaleY
+                                    val hy0 = hy.toInt().coerceIn(0, dh - 2)
+                                    val hwy = hy - hy0
+                                    val hr0 = hy0 * dw
+                                    val hr1 = (hy0 + 1) * dw
 
-                val hy = y * haloScaleY
-                val hy0 = hy.toInt().coerceIn(0, dh - 2)
-                val hwy = hy - hy0
-                val hr0 = hy0 * dw
-                val hr1 = (hy0 + 1) * dw
+                                    if (!use2x2Binning) {
+                                        val sy = cropY + y
+                                        if (ringFilledUpTo != sy - 1) {
+                                            for (k in -2..2) {
+                                                fillBayerRow(sy + k, bayerRing[((sy + k) % 5 + 5) % 5])
+                                            }
+                                        } else {
+                                            fillBayerRow(sy + 2, bayerRing[((sy + 2) % 5 + 5) % 5])
+                                        }
+                                        ringFilledUpTo = sy
+                                    }
 
-                if (!use2x2Binning) {
-                    val sy = cropY + y
-                    if (ringFilledUpTo != sy - 1) {
-                        for (k in -2..2) {
-                            fillBayerRow(sy + k, bayerRing[((sy + k) % 5 + 5) % 5])
+                                    val syCur = cropY + y
+                                    val rM2 = bayerRing[((syCur - 2) % 5 + 5) % 5]
+                                    val rM1 = bayerRing[((syCur - 1) % 5 + 5) % 5]
+                                    val r0  = bayerRing[((syCur) % 5 + 5) % 5]
+                                    val rP1 = bayerRing[((syCur + 1) % 5 + 5) % 5]
+                                    val rP2 = bayerRing[((syCur + 2) % 5 + 5) % 5]
+                                    val yMod = syCur and 1
+
+                                    for (x in 0 until outW) {
+                                        var sr: Float
+                                        var sg: Float
+                                        var sb: Float
+
+                                        if (use2x2Binning) {
+                                            val bx = (cropX + x * 2) and 0xFFFE
+                                            val by = (cropY + y * 2) and 0xFFFE
+                                            val q00 = sampleBayer(bx, by)
+                                            val q01 = sampleBayer(bx + 1, by)
+                                            val q10 = sampleBayer(bx, by + 1)
+                                            val q11 = sampleBayer(bx + 1, by + 1)
+                                            sr = when { rRow == 0 && rCol == 0 -> q00; rRow == 0 -> q01; rCol == 0 -> q10; else -> q11 }
+                                            sb = when { bRow == 0 && bCol == 0 -> q00; bRow == 0 -> q01; bCol == 0 -> q10; else -> q11 }
+                                            sg = (q00 + q01 + q10 + q11 - sr - sb) * 0.5f
+                                        } else {
+                                            val rx = x + 2
+                                            val xMod = (cropX + x) and 1
+                                            val c = r0[rx]
+                                            if (yMod == rRow && xMod == rCol) {
+                                                sr = c
+                                                sg = ((4f * c + 2f * (rM1[rx] + rP1[rx] + r0[rx - 1] + r0[rx + 1])
+                                                    - (rM2[rx] + rP2[rx] + r0[rx - 2] + r0[rx + 2])) * 0.125f).coerceAtLeast(0f)
+                                                sb = ((6f * c + 2f * (rM1[rx - 1] + rM1[rx + 1] + rP1[rx - 1] + rP1[rx + 1])
+                                                    - 1.5f * (rM2[rx] + rP2[rx] + r0[rx - 2] + r0[rx + 2])) * 0.125f).coerceAtLeast(0f)
+                                            } else if (yMod == bRow && xMod == bCol) {
+                                                sb = c
+                                                sg = ((4f * c + 2f * (rM1[rx] + rP1[rx] + r0[rx - 1] + r0[rx + 1])
+                                                    - (rM2[rx] + rP2[rx] + r0[rx - 2] + r0[rx + 2])) * 0.125f).coerceAtLeast(0f)
+                                                sr = ((6f * c + 2f * (rM1[rx - 1] + rM1[rx + 1] + rP1[rx - 1] + rP1[rx + 1])
+                                                    - 1.5f * (rM2[rx] + rP2[rx] + r0[rx - 2] + r0[rx + 2])) * 0.125f).coerceAtLeast(0f)
+                                            } else if (yMod == rRow) {
+                                                sg = c
+                                                sr = ((5f * c + 4f * (r0[rx - 1] + r0[rx + 1])
+                                                    - (rM1[rx - 1] + rM1[rx + 1] + rP1[rx - 1] + rP1[rx + 1] + r0[rx - 2] + r0[rx + 2])
+                                                    + 0.5f * (rM2[rx] + rP2[rx])) * 0.125f).coerceAtLeast(0f)
+                                                sb = ((5f * c + 4f * (rM1[rx] + rP1[rx])
+                                                    - (rM1[rx - 1] + rM1[rx + 1] + rP1[rx - 1] + rP1[rx + 1] + rM2[rx] + rP2[rx])
+                                                    + 0.5f * (r0[rx - 2] + r0[rx + 2])) * 0.125f).coerceAtLeast(0f)
+                                            } else {
+                                                sg = c
+                                                sb = ((5f * c + 4f * (r0[rx - 1] + r0[rx + 1])
+                                                    - (rM1[rx - 1] + rM1[rx + 1] + rP1[rx - 1] + rP1[rx + 1] + r0[rx - 2] + r0[rx + 2])
+                                                    + 0.5f * (rM2[rx] + rP2[rx])) * 0.125f).coerceAtLeast(0f)
+                                                sr = ((5f * c + 4f * (rM1[rx] + rP1[rx])
+                                                    - (rM1[rx - 1] + rM1[rx + 1] + rP1[rx - 1] + rP1[rx + 1] + rM2[rx] + rP2[rx])
+                                                    + 0.5f * (r0[rx - 2] + r0[rx + 2])) * 0.125f).coerceAtLeast(0f)
+                                            }
+                                        }
+
+                                        sr *= wbR; sg *= wbG; sb *= wbB
+                                        var lr = ((m00 * sr + m01 * sg + m02 * sb).coerceAtLeast(0f) * totalExposure - scaledBlackFloor).coerceAtLeast(0f)
+                                        var lg = ((m10 * sr + m11 * sg + m12 * sb).coerceAtLeast(0f) * totalExposure - scaledBlackFloor).coerceAtLeast(0f)
+                                        var lb = ((m20 * sr + m21 * sg + m22 * sb).coerceAtLeast(0f) * totalExposure - scaledBlackFloor).coerceAtLeast(0f)
+
+                                        if (haloMap != null) {
+                                            val hx = x * haloScaleX
+                                            val hx0 = hx.toInt().coerceIn(0, dw - 2)
+                                            val hwx = hx - hx0
+                                            val halo = (haloMap[hr0 + hx0] * (1f - hwx) + haloMap[hr0 + hx0 + 1] * hwx) * (1f - hwy) +
+                                                (haloMap[hr1 + hx0] * (1f - hwx) + haloMap[hr1 + hx0 + 1] * hwx) * hwy
+                                            if (halo > 0.0005f) {
+                                                lr += halo
+                                                lg += halo * 0.26f
+                                                lb += halo * 0.05f
+                                            }
+                                        }
+
+                                        lr *= warmRMul
+                                        lb *= warmBMul
+                                        applyAgxTransform(lr, lg, lb, contrastBoost, agxOut)
+                                        var dr = agxOut[0]
+                                        var dg = agxOut[1]
+                                        var db = agxOut[2]
+
+                                        val luma = (0.2126f * dr + 0.7152f * dg + 0.0722f * db).coerceIn(0f, 1f)
+                                        if (isMono) {
+                                            val mono = (0.35f * dr + 0.55f * dg + 0.10f * db).coerceIn(0f, 1f)
+                                            dr = mono; dg = mono; db = mono
+                                        } else {
+                                            val shW = (1f - luma) * (1f - luma)
+                                            val hiW = luma * luma
+                                            dr += -0.010f * shW + 0.016f * hiW
+                                            dg += -0.004f * shW + 0.009f * hiW
+                                            db +=  0.012f * shW - 0.014f * hiW
+
+                                            if (customLut != null) {
+                                                val mapped = customLut.sample(dr, dg, db)
+                                                val blend = (lutStrength * 0.70f).coerceIn(0f, 1f)
+                                                dr += (mapped[0] - dr) * blend
+                                                dg += (mapped[1] - dg) * blend
+                                                db += (mapped[2] - db) * blend
+                                            }
+                                        }
+
+                                        val dx = (x * invOutW) - 0.5f
+                                        val vig = (1f - (dx * dx + dy2) * 1.85f * vigStrength).coerceIn(0.55f, 1f)
+                                        dr *= vig; dg *= vig; db *= vig
+
+                                        if (grainAmp > 0.0005f) {
+                                            rng = rng xor (rng shl 13); rng = rng xor (rng ushr 17); rng = rng xor (rng shl 5)
+                                            val n1 = ((rng and 0xFFFF) / 32768f) - 1f
+                                            rng = rng xor (rng shl 13); rng = rng xor (rng ushr 17); rng = rng xor (rng shl 5)
+                                            val n2 = ((rng and 0xFFFF) / 32768f) - 1f
+                                            val gVal = ((n1 + n2) * 0.5f) * grainAmp * (4f * luma * (1f - luma)).coerceIn(0.08f, 1f)
+                                            dr += gVal; dg += gVal * 0.96f; db += gVal * 1.04f
+                                        }
+
+                                        val ir = (dr.coerceIn(0f, 1f) * 255f + 0.5f).toInt()
+                                        val ig = (dg.coerceIn(0f, 1f) * 255f + 0.5f).toInt()
+                                        val ib = (db.coerceIn(0f, 1f) * 255f + 0.5f).toInt()
+                                        stripPixels[stripRowOff + x] = (0xFF shl 24) or (ir shl 16) or (ig shl 8) or ib
+                                    }
+                                }
+
+                                synchronized(bitmapLock) {
+                                    bitmap.setPixels(stripPixels, 0, outW, 0, yStart, outW, hChunk)
+                                }
+                                yStart += hChunk
+                            }
                         }
-                    } else {
-                        fillBayerRow(sy + 2, bayerRing[((sy + 2) % 5 + 5) % 5])
+                    } finally {
+                        latch.countDown()
                     }
-                    ringFilledUpTo = sy
                 }
-
-                val syCur = cropY + y
-                val rM2 = bayerRing[((syCur - 2) % 5 + 5) % 5]
-                val rM1 = bayerRing[((syCur - 1) % 5 + 5) % 5]
-                val r0  = bayerRing[((syCur) % 5 + 5) % 5]
-                val rP1 = bayerRing[((syCur + 1) % 5 + 5) % 5]
-                val rP2 = bayerRing[((syCur + 2) % 5 + 5) % 5]
-                val yMod = syCur and 1
-
-                for (x in 0 until outW) {
-                    var sr: Float
-                    var sg: Float
-                    var sb: Float
-
-                    if (use2x2Binning) {
-                        val bx = (cropX + x * 2) and 0xFFFE
-                        val by = (cropY + y * 2) and 0xFFFE
-                        val q00 = sampleBayer(bx, by)
-                        val q01 = sampleBayer(bx + 1, by)
-                        val q10 = sampleBayer(bx, by + 1)
-                        val q11 = sampleBayer(bx + 1, by + 1)
-                        sr = when { rRow == 0 && rCol == 0 -> q00; rRow == 0 -> q01; rCol == 0 -> q10; else -> q11 }
-                        sb = when { bRow == 0 && bCol == 0 -> q00; bRow == 0 -> q01; bCol == 0 -> q10; else -> q11 }
-                        sg = (q00 + q01 + q10 + q11 - sr - sb) * 0.5f
-                    } else {
-                        val rx = x + 2
-                        val xMod = (cropX + x) and 1
-                        val c = r0[rx]
-                        if (yMod == rRow && xMod == rCol) {
-                            sr = c
-                            sg = ((4f * c + 2f * (rM1[rx] + rP1[rx] + r0[rx - 1] + r0[rx + 1])
-                                - (rM2[rx] + rP2[rx] + r0[rx - 2] + r0[rx + 2])) * 0.125f).coerceAtLeast(0f)
-                            sb = ((6f * c + 2f * (rM1[rx - 1] + rM1[rx + 1] + rP1[rx - 1] + rP1[rx + 1])
-                                - 1.5f * (rM2[rx] + rP2[rx] + r0[rx - 2] + r0[rx + 2])) * 0.125f).coerceAtLeast(0f)
-                        } else if (yMod == bRow && xMod == bCol) {
-                            sb = c
-                            sg = ((4f * c + 2f * (rM1[rx] + rP1[rx] + r0[rx - 1] + r0[rx + 1])
-                                - (rM2[rx] + rP2[rx] + r0[rx - 2] + r0[rx + 2])) * 0.125f).coerceAtLeast(0f)
-                            sr = ((6f * c + 2f * (rM1[rx - 1] + rM1[rx + 1] + rP1[rx - 1] + rP1[rx + 1])
-                                - 1.5f * (rM2[rx] + rP2[rx] + r0[rx - 2] + r0[rx + 2])) * 0.125f).coerceAtLeast(0f)
-                        } else if (yMod == rRow) {
-                            sg = c
-                            sr = ((5f * c + 4f * (r0[rx - 1] + r0[rx + 1])
-                                - (rM1[rx - 1] + rM1[rx + 1] + rP1[rx - 1] + rP1[rx + 1] + r0[rx - 2] + r0[rx + 2])
-                                + 0.5f * (rM2[rx] + rP2[rx])) * 0.125f).coerceAtLeast(0f)
-                            sb = ((5f * c + 4f * (rM1[rx] + rP1[rx])
-                                - (rM1[rx - 1] + rM1[rx + 1] + rP1[rx - 1] + rP1[rx + 1] + rM2[rx] + rP2[rx])
-                                + 0.5f * (r0[rx - 2] + r0[rx + 2])) * 0.125f).coerceAtLeast(0f)
-                        } else {
-                            sg = c
-                            sb = ((5f * c + 4f * (r0[rx - 1] + r0[rx + 1])
-                                - (rM1[rx - 1] + rM1[rx + 1] + rP1[rx - 1] + rP1[rx + 1] + r0[rx - 2] + r0[rx + 2])
-                                + 0.5f * (rM2[rx] + rP2[rx])) * 0.125f).coerceAtLeast(0f)
-                            sr = ((5f * c + 4f * (rM1[rx] + rP1[rx])
-                                - (rM1[rx - 1] + rM1[rx + 1] + rP1[rx - 1] + rP1[rx + 1] + rM2[rx] + rP2[rx])
-                                + 0.5f * (r0[rx - 2] + r0[rx + 2])) * 0.125f).coerceAtLeast(0f)
-                        }
-                    }
-
-                    sr *= wbR; sg *= wbG; sb *= wbB
-                    var lr = ((m00 * sr + m01 * sg + m02 * sb).coerceAtLeast(0f) * totalExposure - scaledBlackFloor).coerceAtLeast(0f)
-                    var lg = ((m10 * sr + m11 * sg + m12 * sb).coerceAtLeast(0f) * totalExposure - scaledBlackFloor).coerceAtLeast(0f)
-                    var lb = ((m20 * sr + m21 * sg + m22 * sb).coerceAtLeast(0f) * totalExposure - scaledBlackFloor).coerceAtLeast(0f)
-
-                    if (haloMap != null) {
-                        val hx = x * haloScaleX
-                        val hx0 = hx.toInt().coerceIn(0, dw - 2)
-                        val hwx = hx - hx0
-                        val halo = (haloMap[hr0 + hx0] * (1f - hwx) + haloMap[hr0 + hx0 + 1] * hwx) * (1f - hwy) +
-                            (haloMap[hr1 + hx0] * (1f - hwx) + haloMap[hr1 + hx0 + 1] * hwx) * hwy
-                        if (halo > 0.0005f) {
-                            lr += halo
-                            lg += halo * 0.26f
-                            lb += halo * 0.05f
-                        }
-                    }
-
-                    lr *= warmRMul
-                    lb *= warmBMul
-                    applyAgxTransform(lr, lg, lb, contrastBoost, agxOut)
-                    var dr = agxOut[0]
-                    var dg = agxOut[1]
-                    var db = agxOut[2]
-
-                    val luma = (0.2126f * dr + 0.7152f * dg + 0.0722f * db).coerceIn(0f, 1f)
-                    if (isMono) {
-                        val mono = (0.35f * dr + 0.55f * dg + 0.10f * db).coerceIn(0f, 1f)
-                        dr = mono; dg = mono; db = mono
-                    } else {
-                        val shW = (1f - luma) * (1f - luma)
-                        val hiW = luma * luma
-                        dr += -0.010f * shW + 0.016f * hiW
-                        dg += -0.004f * shW + 0.009f * hiW
-                        db +=  0.012f * shW - 0.014f * hiW
-
-                        if (customLut != null) {
-                            val mapped = customLut.sample(dr, dg, db)
-                            val blend = (lutStrength * 0.70f).coerceIn(0f, 1f)
-                            dr += (mapped[0] - dr) * blend
-                            dg += (mapped[1] - dg) * blend
-                            db += (mapped[2] - db) * blend
-                        }
-                    }
-
-                    val dx = (x * invOutW) - 0.5f
-                    val vig = (1f - (dx * dx + dy2) * 1.85f * vigStrength).coerceIn(0.55f, 1f)
-                    dr *= vig; dg *= vig; db *= vig
-
-                    if (grainAmp > 0.0005f) {
-                        rng = rng xor (rng shl 13); rng = rng xor (rng ushr 17); rng = rng xor (rng shl 5)
-                        val n1 = ((rng and 0xFFFF) / 32768f) - 1f
-                        rng = rng xor (rng shl 13); rng = rng xor (rng ushr 17); rng = rng xor (rng shl 5)
-                        val n2 = ((rng and 0xFFFF) / 32768f) - 1f
-                        val gVal = ((n1 + n2) * 0.5f) * grainAmp * (4f * luma * (1f - luma)).coerceIn(0.08f, 1f)
-                        dr += gVal; dg += gVal * 0.96f; db += gVal * 1.04f
-                    }
-
-                    val ir = (dr.coerceIn(0f, 1f) * 255f + 0.5f).toInt()
-                    val ig = (dg.coerceIn(0f, 1f) * 255f + 0.5f).toInt()
-                    val ib = (db.coerceIn(0f, 1f) * 255f + 0.5f).toInt()
-                    stripPixels[stripRowOff + x] = (0xFF shl 24) or (ir shl 16) or (ig shl 8) or ib
-                }
             }
-
-            bitmap.setPixels(stripPixels, 0, outW, 0, yStart, outW, hChunk)
-            yStart += hChunk
+            latch.await()
+        } finally {
+            pool.shutdown()
         }
 
         val finalBitmap = rotateAndMirror(bitmap, rotationDegrees, mirrorHorizontal)
-        Log.i(TAG, "Developed Film RAW ${rawWidth}x${rawHeight} -> ${finalBitmap.width}x${finalBitmap.height} in ${System.currentTimeMillis() - t0}ms")
+        Log.i(TAG, "Developed Film RAW (CPU) ${rawWidth}x${rawHeight} -> ${finalBitmap.width}x${finalBitmap.height} in ${System.currentTimeMillis() - t0}ms")
         return finalBitmap
     }
 

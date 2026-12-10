@@ -44,8 +44,11 @@ import com.potret.app.color.PhotoColorGrader
 import com.potret.app.color.StyleAdjustment
 import com.potret.app.depth.DepthEngine
 import com.potret.app.gl.GlCameraRenderer
+import com.potret.app.gl.ViewfinderGeometry
 import com.potret.app.hardware.CameraHardwareProbe
+import com.potret.app.hardware.CameraSpec
 import com.potret.app.hardware.HardwareProbeReport
+import com.potret.app.hardware.LensRole
 import com.potret.app.raw.FilmRawProcessor
 import com.potret.app.raw.FilmRawSettings
 import com.potret.app.video.AudioMicMode
@@ -208,12 +211,20 @@ class CameraController(
     private var activeRecordingHeight = 1920
     private var activeRecordingRotationDeg = 0f
 
+    private val cameraSpecById: Map<String, CameraSpec> = hardwareReport.cameras.associateBy { it.id }
     private val uwPhysicalId: String? = hardwareReport.cameras
-        .firstOrNull { it.isPhysicalOnly && it.facing == "BACK" && (it.equiv35mm ?: 99) < 19 }?.id
+        .firstOrNull { it.isPhysicalOnly && it.facing == "BACK" && it.lensRole == LensRole.ULTRAWIDE }?.id
     private val mainPhysicalId: String? = hardwareReport.cameras
-        .firstOrNull { it.isPhysicalOnly && it.facing == "BACK" && (it.equiv35mm ?: 0) in 19..35 }?.id
+        .firstOrNull { it.isPhysicalOnly && it.facing == "BACK" && it.lensRole == LensRole.MAIN }?.id
     private val telePhysicalId: String? = hardwareReport.cameras
-        .firstOrNull { it.isPhysicalOnly && it.facing == "BACK" && (it.equiv35mm ?: 0) >= 45 }?.id
+        .firstOrNull { it.isPhysicalOnly && it.facing == "BACK" && it.lensRole == LensRole.TELEPHOTO }?.id
+    private val rearBaseFocalMm: Int = hardwareReport.cameras
+        .firstOrNull { it.id == mainPhysicalId }?.equiv35mm
+        ?: hardwareReport.cameras.firstOrNull { it.id == hardwareReport.logicalBackCameraId }?.equiv35mm
+        ?: 23
+    private val frontBaseFocalMm: Int = hardwareReport.cameras
+        .firstOrNull { it.id == hardwareReport.frontCameraId }?.equiv35mm
+        ?: 21
 
     @Volatile private var currentZoom = 1.0f
     @Volatile private var minZoom = 0.6f
@@ -235,9 +246,10 @@ class CameraController(
     @Volatile private var lastFocalLengthMm: Float? = null
     @Volatile private var pendingCaptureSnapshot: CaptureExifSnapshot? = null
 
-    private var awaitingRawFrame: PendingRawFrame? = null
-    private var awaitingRawResult: TotalCaptureResult? = null
-    private var rawResultFallbackRunnable: Runnable? = null
+    private val pendingRawFrames = LinkedHashMap<Long, PendingRawFrame>()
+    private val pendingRawResults = LinkedHashMap<Long, TotalCaptureResult>()
+    private val pendingRawFrameInsertedAtMs = LinkedHashMap<Long, Long>()
+    private var rawSweepRunnable: Runnable? = null
 
     private var lastZoomDispatchMs = 0L
     private var zoomAnimator: ValueAnimator? = null
@@ -485,7 +497,7 @@ class CameraController(
         isAeAfLocked = false
         lockedFocusRegions = null
         isCinemaShutterLocked = false
-        renderer.setActivePhysicalLens(null)
+        renderer.setActiveLensRole(if (useFrontCamera) LensRole.FRONT else LensRole.MAIN)
         reopenCamera()
     }
 
@@ -700,7 +712,7 @@ class CameraController(
             val chars = currentCharacteristics ?: return@post
 
             val zoomSnapshot = currentZoom
-            val baseMm = if (useFrontCamera) 21 else 23
+            val baseMm = if (useFrontCamera) frontBaseFocalMm else rearBaseFocalMm
             val equivMm = (baseMm * zoomSnapshot).roundToInt().coerceAtLeast(12)
             val sensorOrient = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
             val finalRotationDeg = if (useFrontCamera) {
@@ -722,10 +734,6 @@ class CameraController(
 
             if (isSessionUsingFilmRaw && rawImageReader != null) {
                 try {
-                    awaitingRawFrame = null
-                    awaitingRawResult = null
-                    rawResultFallbackRunnable?.let { cameraHandler.removeCallbacks(it) }
-
                     val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
                     builder.addTarget(rawImageReader!!.surface)
                     previewInputSurface?.let { builder.addTarget(it) }
@@ -745,8 +753,11 @@ class CameraController(
                             request: CaptureRequest,
                             result: TotalCaptureResult
                         ) {
-                            awaitingRawResult = result
-                            tryDispatchPendingRaw()
+                            val ts = result.get(CaptureResult.SENSOR_TIMESTAMP)
+                                ?: SystemClock.elapsedRealtimeNanos()
+                            pendingRawResults[ts] = result
+                            trimPendingRawQueues()
+                            tryPairAndDispatchPendingRaw()
                         }
                     }, cameraHandler)
                 } catch (e: Exception) {
@@ -799,26 +810,67 @@ class CameraController(
         }
     }
 
-    private fun tryDispatchPendingRaw() {
-        val frame = awaitingRawFrame ?: return
-        val res = awaitingRawResult
-        if (res == null) {
-            rawResultFallbackRunnable?.let { cameraHandler.removeCallbacks(it) }
-            val fallback = Runnable {
-                val pending = awaitingRawFrame ?: return@Runnable
-                awaitingRawFrame = null
-                dispatchRawDevelopment(pending, awaitingRawResult)
-                awaitingRawResult = null
+    private fun trimPendingRawQueues() {
+        while (pendingRawFrames.size > 6) {
+            val oldest = pendingRawFrames.keys.first()
+            pendingRawFrames.remove(oldest)
+            pendingRawFrameInsertedAtMs.remove(oldest)
+        }
+        while (pendingRawResults.size > 8) {
+            pendingRawResults.remove(pendingRawResults.keys.first())
+        }
+    }
+
+    private fun tryPairAndDispatchPendingRaw() {
+        val matchedPairs = mutableListOf<Pair<PendingRawFrame, TotalCaptureResult>>()
+        val frameKeys = pendingRawFrames.keys.toList()
+        for (frameTs in frameKeys) {
+            val exactResult = pendingRawResults[frameTs]
+            val matchedResultTs = if (exactResult != null) {
+                frameTs
+            } else {
+                pendingRawResults.keys.minByOrNull { abs(it - frameTs) }
+                    ?.takeIf { abs(it - frameTs) <= 5_000_000L }
             }
-            rawResultFallbackRunnable = fallback
-            cameraHandler.postDelayed(fallback, 500L)
+            if (matchedResultTs != null) {
+                val frame = pendingRawFrames.remove(frameTs)
+                pendingRawFrameInsertedAtMs.remove(frameTs)
+                val res = pendingRawResults.remove(matchedResultTs)
+                if (frame != null && res != null) {
+                    matchedPairs.add(frame to res)
+                }
+            }
+        }
+        for ((frame, res) in matchedPairs) {
+            dispatchRawDevelopment(frame, res)
+        }
+        scheduleRawOrphanSweep()
+    }
+
+    private fun scheduleRawOrphanSweep() {
+        rawSweepRunnable?.let { cameraHandler.removeCallbacks(it) }
+        if (pendingRawFrames.isEmpty()) {
+            rawSweepRunnable = null
             return
         }
-
-        rawResultFallbackRunnable?.let { cameraHandler.removeCallbacks(it) }
-        awaitingRawFrame = null
-        awaitingRawResult = null
-        dispatchRawDevelopment(frame, res)
+        val sweep = Runnable {
+            val nowMs = SystemClock.uptimeMillis()
+            val expired = pendingRawFrameInsertedAtMs.entries
+                .filter { nowMs - it.value >= 3000L }
+                .map { it.key }
+            for (ts in expired) {
+                val orphan = pendingRawFrames.remove(ts)
+                pendingRawFrameInsertedAtMs.remove(ts)
+                if (orphan != null) {
+                    val closestKey = pendingRawResults.keys.minByOrNull { abs(it - ts) }
+                    val fallbackRes = closestKey?.let { pendingRawResults.remove(it) }
+                    dispatchRawDevelopment(orphan, fallbackRes)
+                }
+            }
+            scheduleRawOrphanSweep()
+        }
+        rawSweepRunnable = sweep
+        cameraHandler.postDelayed(sweep, 3000L)
     }
 
     private fun dispatchRawDevelopment(frame: PendingRawFrame, result: TotalCaptureResult?) {
@@ -839,7 +891,7 @@ class CameraController(
             result
         }
 
-        val baseMm = if (frame.isFront) 21 else 23
+        val baseMm = if (frame.isFront) frontBaseFocalMm else rearBaseFocalMm
         val equivMm = (baseMm * frame.zoomRatio).roundToInt().coerceAtLeast(12)
         val exifMeta = CaptureExifSnapshot(
             aperture = effectiveResult?.get(CaptureResult.LENS_APERTURE) ?: lastAperture ?: fallbackApertureForLens(physId),
@@ -855,6 +907,7 @@ class CameraController(
         val isPortraitShot = currentMode == CaptureMode.PORTRAIT
         val fStopForPortrait = portraitAperture.fStop
         val tapFocus = if (SystemClock.uptimeMillis() - lastTapFocusTimeMs < 12_000L) lastTapFocusPoint else null
+        val nativeZoom = nativeZoomForPhysicalId(physId)
 
         isDevelopingRaw = true
         developingLabel = if (isPortraitShot) "Developing Portrait..." else "Developing Film RAW..."
@@ -870,7 +923,7 @@ class CameraController(
                     chars = activeChars,
                     result = effectiveResult,
                     zoomRatio = frame.zoomRatio,
-                    activePhysicalId = physId,
+                    nativeZoom = nativeZoom,
                     rotationDegrees = frame.rotationDegrees,
                     mirrorHorizontal = frame.isFront,
                     settings = frame.rawSettings,
@@ -944,16 +997,15 @@ class CameraController(
 
     fun captureVideoSnapshot() {
         if (!isRecording) return
-        val maxEdge = 2560f
-        val recW = activeRecordingWidth.coerceAtLeast(720)
-        val recH = activeRecordingHeight.coerceAtLeast(720)
-        val scale = (maxEdge / maxOf(recW, recH).toFloat()).coerceAtMost(1f)
-        val snapW = ((recW * scale).roundToInt() / 2) * 2
-        val snapH = ((recH * scale).roundToInt() / 2) * 2
-        val rotDeg = activeRecordingRotationDeg
+        val isDual = currentDualViewLayout != DualViewLayout.OFF
+        val snapGeo = ViewfinderGeometry.uprightSnapshotGeometry(
+            isOpenGate = currentVideoQuality.isOpenGate,
+            isDualView = isDual,
+            deviceRotationDeg = deviceRotationDegrees
+        )
 
         val zoomSnapshot = currentZoom
-        val baseMm = if (useFrontCamera) 21 else 23
+        val baseMm = if (useFrontCamera) frontBaseFocalMm else rearBaseFocalMm
         val equivMm = (baseMm * zoomSnapshot).roundToInt().coerceAtLeast(12)
         val meta = CaptureExifSnapshot(
             aperture = lastAperture ?: fallbackApertureForLens(activePhysicalId),
@@ -967,7 +1019,7 @@ class CameraController(
         )
         val lookTitle = currentCustomLut?.name ?: currentLook.displayName
 
-        renderer.captureSnapshot(snapW, snapH, rotDeg) { bitmap ->
+        renderer.captureSnapshot(snapGeo.width, snapGeo.height, snapGeo.rotationDeg) { bitmap ->
             if (bitmap == null) {
                 onError("Snapshot failed")
                 return@captureSnapshot
@@ -1018,7 +1070,7 @@ class CameraController(
         cameraHandler.post {
             try {
                 val isDual = currentDualViewLayout != DualViewLayout.OFF
-                val useHlg = isSessionUsingHlg10 && !isDual && !currentVideoQuality.isSlowMo
+                var useHlg = isSessionUsingHlg10 && renderer.supportsTrue10BitEgl() && !isDual && !currentVideoQuality.isSlowMo
                 val slowFactor = if (currentVideoQuality.isSlowMo) activeSlowMoFactor else 1f
                 val playbackFps = when {
                     currentVideoQuality.isSlowMo -> 24
@@ -1029,7 +1081,7 @@ class CameraController(
                 val overrideLong = if (isDual) 1920 else null
                 val fileTag = if (isDual) "DUAL" else null
 
-                val spec = videoRecorder.start(
+                var spec = videoRecorder.start(
                     quality = currentVideoQuality,
                     includeAudio = includeAudio,
                     micMode = currentAudioMicMode,
@@ -1047,7 +1099,7 @@ class CameraController(
                 isRecording = true
                 isRecordingPaused = false
                 emitRuntimeInfo()
-                val attached = renderer.startRecordingSurface(
+                var attached = renderer.startRecordingSurface(
                     encoderSurface = spec.surface,
                     width = spec.width,
                     height = spec.height,
@@ -1056,6 +1108,34 @@ class CameraController(
                     slowMotionFactor = slowFactor,
                     onFrameEncoded = {}
                 )
+                if (!attached && useHlg) {
+                    videoRecorder.stop()
+                    useHlg = false
+                    spec = videoRecorder.start(
+                        quality = currentVideoQuality,
+                        includeAudio = includeAudio,
+                        micMode = currentAudioMicMode,
+                        useHlg10 = false,
+                        deviceRotationDegrees = deviceRotationDegrees,
+                        overrideShortEdge = overrideShort,
+                        overrideLongEdge = overrideLong,
+                        playbackFps = playbackFps,
+                        fileTag = fileTag,
+                        onAudioLevels = onAudioLevels
+                    )
+                    activeRecordingWidth = spec.width
+                    activeRecordingHeight = spec.height
+                    activeRecordingRotationDeg = spec.rotationDeg
+                    attached = renderer.startRecordingSurface(
+                        encoderSurface = spec.surface,
+                        width = spec.width,
+                        height = spec.height,
+                        rotationDeg = spec.rotationDeg,
+                        prefer10Bit = false,
+                        slowMotionFactor = slowFactor,
+                        onFrameEncoded = {}
+                    )
+                }
                 if (!attached) {
                     videoRecorder.stop()
                     isRecording = false
@@ -1273,7 +1353,7 @@ class CameraController(
         boundFilmRawPhysicalId = if (wantFilmRaw) targetFilmRawPhys else null
         if (boundFilmRawPhysicalId != null) {
             activePhysicalId = boundFilmRawPhysicalId
-            renderer.setActivePhysicalLens(boundFilmRawPhysicalId)
+            renderer.setActiveLensRole(lensRoleForPhysicalId(boundFilmRawPhysicalId))
         }
         emitRuntimeInfo()
 
@@ -1311,7 +1391,7 @@ class CameraController(
                         (sensorOrient + deviceRotationDegrees) % 360
                     }
 
-                    awaitingRawFrame = PendingRawFrame(
+                    val pendingFrame = PendingRawFrame(
                         rawShorts = shorts,
                         width = image.width,
                         height = image.height,
@@ -1327,10 +1407,13 @@ class CameraController(
                         lutStrength = currentLutStrength,
                         rawSettings = filmRawSettings
                     )
+                    pendingRawFrames[pendingFrame.timestampNs] = pendingFrame
+                    pendingRawFrameInsertedAtMs[pendingFrame.timestampNs] = SystemClock.uptimeMillis()
+                    trimPendingRawQueues()
                 } finally {
                     image.close()
                 }
-                tryDispatchPendingRaw()
+                tryPairAndDispatchPendingRaw()
             }, cameraHandler)
             rawImageReader = rReader
             val rawConfig = OutputConfiguration(rReader.surface).apply {
@@ -1808,7 +1891,7 @@ class CameraController(
             val physId = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
             if (physId != activePhysicalId) {
                 activePhysicalId = physId
-                renderer.setActivePhysicalLens(physId)
+                renderer.setActiveLensRole(lensRoleForPhysicalId(physId))
                 emitRuntimeInfo()
             }
 
@@ -2029,16 +2112,23 @@ class CameraController(
         }
     }
 
-    private fun fallbackApertureForLens(physId: String?): Float = when (physId) {
-        "3" -> 2.2f
-        "4" -> 2.0f
-        else -> 1.62f
+    private fun lensRoleForPhysicalId(physId: String?): LensRole {
+        if (useFrontCamera) return LensRole.FRONT
+        return physId?.let { cameraSpecById[it]?.lensRole } ?: LensRole.MAIN
     }
 
-    private fun fallbackFocalForLens(physId: String?): Float = when (physId) {
-        "3" -> 2.16f
-        "4" -> 9.00f
-        else -> 6.55f
+    private fun fallbackApertureForLens(physId: String?): Float {
+        val spec = physId?.let { cameraSpecById[it] }
+            ?: cameraSpecById[if (useFrontCamera) hardwareReport.frontCameraId else mainPhysicalId]
+            ?: cameraSpecById[hardwareReport.logicalBackCameraId]
+        return spec?.apertures?.firstOrNull() ?: 1.62f
+    }
+
+    private fun fallbackFocalForLens(physId: String?): Float {
+        val spec = physId?.let { cameraSpecById[it] }
+            ?: cameraSpecById[if (useFrontCamera) hardwareReport.frontCameraId else mainPhysicalId]
+            ?: cameraSpecById[hardwareReport.logicalBackCameraId]
+        return spec?.focalLengthsMm?.firstOrNull() ?: 6.55f
     }
 
     private fun quantizeOrientation(rawDeg: Int, current: Int): Int {
@@ -2082,9 +2172,11 @@ class CameraController(
 
     private fun closeSessionInternal() {
         sessionGeneration++
-        rawResultFallbackRunnable?.let { cameraHandler.removeCallbacks(it) }
-        awaitingRawFrame = null
-        awaitingRawResult = null
+        rawSweepRunnable?.let { cameraHandler.removeCallbacks(it) }
+        rawSweepRunnable = null
+        pendingRawFrames.clear()
+        pendingRawResults.clear()
+        pendingRawFrameInsertedAtMs.clear()
         runCatching { captureSession?.close() }
         captureSession = null
         runCatching { imageReader?.close() }
@@ -2104,7 +2196,7 @@ class CameraController(
     }
 
     private fun emitRuntimeInfo() {
-        val baseMm = if (useFrontCamera) 21 else 23
+        val baseMm = if (useFrontCamera) frontBaseFocalMm else rearBaseFocalMm
         val equivMm = (baseMm * currentZoom).roundToInt().coerceAtLeast(12)
         onRuntimeUpdate(
             CameraRuntimeInfo(

@@ -4,10 +4,10 @@ A Leica-inspired, minimal Android camera app built for **stock Xiaomi 15 (`dada`
 
 Designed around a matte obsidian viewfinder, progressive disclosure, and direct Camera2 + OpenGL ES 3.0 control over Xiaomi 15's triple rear lenses (`14mm` / `23mm` / `59mm`) and front camera.
 
-## Features (`v0.6.1`)
+## Features (`v0.7.0`)
 
 ### Photo & Film RAW
-- **Scene-Linear `FILM RAW` Engine**: Captures `RAW_SENSOR` frames routed directly to the active physical lens (`0.6x` 14mm, `1x` 23mm, `2.6x` 59mm, `5x`), processed via a 2-pass 64-row streaming pipeline (~30 MB peak heap) with Malvar-Heutler demosaicing, optical black-floor haze removal, 2-tier scene-linear red-orange halation, a photographic 11-EV AgX film print curve, and density-aware 35mm grain.
+- **GPU-Accelerated Scene-Linear `FILM RAW` Engine**: Captures `RAW_SENSOR` frames routed directly to the active physical lens (`0.6x` 14mm, `1x` 23mm, `2.6x` 59mm, `5x`) with timestamp-keyed `TotalCaptureResult` pairing, processed via an OpenGL ES 3.0 tile-streamed GPU shader on Adreno 830 (with multi-threaded CPU fallback) featuring Malvar-Heutler demosaicing, optical black-floor haze removal, 2-tier scene-linear red-orange halation, a photographic 11-EV AgX film print curve, and density-aware 35mm grain.
 - **Live GPU Color Looks & `.cube` 3D LUTs**: OpenGL ES 3.0 grading at 60fps with 6 curated looks (**Authentic**, **Cine Grade**, **Vibrant**, **Natural**, **Monochrom**, **Flat Log**), a 2D **Tone & Warmth** touch pad, 5 bundled starter `.cube` LUTs (Kodak Portra 400, Fuji Classic Chrome, Vivo ZEISS Cine, Leica M Street, Tokyo Night Neon), and custom `.cube` LUT import.
 - **Optical Portrait Mode & Offline Depth Studio**: Portrait mode (`35mm` / `59mm` / `75mm`, `f/1.4–f/4.0`) and post-shot refocusing powered by **Depth Anything V2 Small (INT8 ONNX, ~25 MB on-demand)**, a 640px edge-aware Guided Filter, and halo-free linear-light 28-tap circular disc bokeh.
 - **Full EXIF & Recent Shots Gallery**: Swipeable photo/video review overlay with aperture, shutter speed, ISO, focal length, 35mm equivalent, share, and optional Depth Studio entry.
