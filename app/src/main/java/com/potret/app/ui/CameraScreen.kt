@@ -15,10 +15,12 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -140,10 +142,10 @@ fun CameraScreen(
     val clipboard = LocalClipboardManager.current
 
     val lutPickerLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) {
-            viewModel.importCubeLut(uri)
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            viewModel.importCubeLuts(uris)
         }
     }
 
@@ -827,12 +829,16 @@ fun CameraScreen(
                             val selected = state.activeCustomLut?.id == lut.id
                             LookChip(
                                 title = lut.name,
-                                subtitle = "${lut.size}³ .cube 3D LUT",
+                                subtitle = "${lut.size}³ ${lut.sourceFormat} LUT",
                                 accentColor = PotretColors.FocusGold,
                                 selected = selected,
                                 onClick = {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     viewModel.selectCustomLut(lut)
+                                },
+                                onLongClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    viewModel.deleteCustomLut(lut)
                                 }
                             )
                         }
@@ -848,7 +854,7 @@ fun CameraScreen(
                             horizontalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
                             Icon(Icons.Rounded.Add, contentDescription = null, tint = PotretColors.WarmWhite, modifier = Modifier.size(16.dp))
-                            Text(".cube LUT", color = PotretColors.WarmWhite, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            Text(".cube / .png LUT", color = PotretColors.WarmWhite, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                         }
                     }
 
@@ -1426,13 +1432,15 @@ private fun CompositionCoachOverlay(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun LookChip(
     title: String,
     subtitle: String,
     accentColor: Color,
     selected: Boolean,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null
 ) {
     Column(
         modifier = Modifier
@@ -1443,7 +1451,10 @@ private fun LookChip(
                 color = if (selected) accentColor else PotretColors.PillBorder,
                 shape = RoundedCornerShape(16.dp)
             )
-            .clickable(onClick = onClick)
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick
+            )
             .padding(horizontal = 14.dp, vertical = 10.dp)
     ) {
         Row(

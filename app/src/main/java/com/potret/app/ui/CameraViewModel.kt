@@ -519,20 +519,55 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun importCubeLut(uri: Uri) {
+        importCubeLuts(listOf(uri))
+    }
+
+    fun importCubeLuts(uris: List<Uri>) {
+        if (uris.isEmpty()) return
         viewModelScope.launch {
-            val result = CubeLutStore.importFromUri(appContext, uri)
-            if (result.isSuccess) {
-                val lut = result.getOrThrow()
-                val updated = listOf(lut) + _uiState.value.customLuts.filterNot { it.id == lut.id }
-                _uiState.update {
-                    it.copy(customLuts = updated, activeCustomLut = lut)
+            val imported = mutableListOf<CubeLut>()
+            var lastError: String? = null
+            for (uri in uris) {
+                val result = CubeLutStore.importFromUri(appContext, uri)
+                if (result.isSuccess) {
+                    imported.add(result.getOrThrow())
+                } else {
+                    lastError = result.exceptionOrNull()?.message
                 }
-                cameraController.setCustomLut(lut)
-                showToast("Imported LUT: ${lut.name}")
+            }
+            if (imported.isNotEmpty()) {
+                val importedIds = imported.map { it.id }.toSet()
+                val updated = imported.reversed() + _uiState.value.customLuts.filterNot { it.id in importedIds }
+                val active = imported.last()
+                _uiState.update {
+                    it.copy(customLuts = updated, activeCustomLut = active)
+                }
+                cameraController.setCustomLut(active)
+                val msg = if (imported.size == 1) {
+                    "Imported LUT: ${active.name}"
+                } else {
+                    "Imported ${imported.size} LUTs"
+                }
+                showToast(msg)
             } else {
-                showToast("LUT import failed: ${result.exceptionOrNull()?.message}")
+                showToast("LUT import failed: ${lastError ?: "Unsupported file"}")
             }
         }
+    }
+
+    fun deleteCustomLut(lut: CubeLut) {
+        CubeLutStore.deleteLut(lut)
+        val wasActive = _uiState.value.activeCustomLut?.id == lut.id
+        _uiState.update { st ->
+            st.copy(
+                customLuts = st.customLuts.filterNot { it.id == lut.id },
+                activeCustomLut = if (wasActive) null else st.activeCustomLut
+            )
+        }
+        if (wasActive) {
+            cameraController.setLook(_uiState.value.look)
+        }
+        showToast("Removed LUT: ${lut.name}")
     }
 
     fun updateStyleAdjustment(style: StyleAdjustment) {

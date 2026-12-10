@@ -1,6 +1,9 @@
 package com.potret.app.color
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.ColorSpace
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Log
@@ -10,15 +13,17 @@ import java.io.BufferedReader
 import java.io.File
 import java.io.InputStream
 import java.io.InputStreamReader
-import kotlin.math.floor
 import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 data class CubeLut(
     val id: String,
     val name: String,
     val size: Int,
     val data: FloatArray,
-    val filePath: String
+    val filePath: String,
+    val sourceFormat: String = ".cube"
 ) {
     fun sample(rIn: Float, gIn: Float, bIn: Float): FloatArray {
         val out = FloatArray(3)
@@ -73,20 +78,35 @@ object CubeLutStore {
 
     suspend fun importFromUri(context: Context, uri: Uri): Result<CubeLut> = withContext(Dispatchers.IO) {
         runCatching {
-            val displayName = resolveDisplayName(context, uri)
-                .removeSuffix(".cube")
-                .removeSuffix(".CUBE")
+            val rawName = resolveDisplayName(context, uri)
+            val ext = rawName.substringAfterLast('.', "").lowercase()
+            val isImage = ext in setOf("png", "webp", "jpg", "jpeg") ||
+                (context.contentResolver.getType(uri)?.startsWith("image/") == true)
+            val targetExt = if (isImage) "png" else "cube"
+
+            val displayName = rawName
+                .replace(Regex("\\.(cube|png|webp|jpe?g)$", RegexOption.IGNORE_CASE), "")
                 .trim()
                 .ifEmpty { "Custom LUT" }
 
-            val safeFileName = "${System.currentTimeMillis()}_${displayName.replace(Regex("[^A-Za-z0-9_\\-]"), "_")}.cube"
+            val safeFileName = "${System.currentTimeMillis()}_${displayName.replace(Regex("[^A-Za-z0-9_\\-]"), "_")}.$targetExt"
             val dest = File(lutDir(context), safeFileName)
 
             context.contentResolver.openInputStream(uri)?.use { input ->
                 dest.outputStream().use { out -> input.copyTo(out) }
             } ?: error("Cannot read selected file")
 
-            dest.inputStream().use { parse(it, id = safeFileName, fallbackName = displayName, filePath = dest.absolutePath) }
+            val parsed = runCatching {
+                if (isImage) {
+                    parseImageLut(dest, id = safeFileName, fallbackName = displayName)
+                } else {
+                    dest.inputStream().use { parse(it, id = safeFileName, fallbackName = displayName, filePath = dest.absolutePath) }
+                }
+            }
+            if (parsed.isFailure) {
+                runCatching { dest.delete() }
+            }
+            parsed.getOrThrow()
         }
     }
 
@@ -94,23 +114,115 @@ object CubeLutStore {
         val dir = lutDir(context)
         seedBundledLuts(context, dir)
 
-        val files = dir.listFiles { f -> f.isFile && f.extension.equals("cube", ignoreCase = true) }
+        val validExts = setOf("cube", "png", "webp", "jpg", "jpeg")
+        val files = dir.listFiles { f -> f.isFile && f.extension.lowercase() in validExts }
             ?.sortedByDescending { it.lastModified() }
             ?: return@withContext emptyList()
 
         files.mapNotNull { file ->
             runCatching {
-                file.inputStream().use {
-                    parse(
-                        input = it,
-                        id = file.name,
-                        fallbackName = file.nameWithoutExtension.substringAfter("_", file.nameWithoutExtension),
-                        filePath = file.absolutePath
-                    )
+                val fallback = file.nameWithoutExtension.substringAfter("_", file.nameWithoutExtension)
+                if (file.extension.equals("cube", ignoreCase = true)) {
+                    file.inputStream().use {
+                        parse(
+                            input = it,
+                            id = file.name,
+                            fallbackName = fallback,
+                            filePath = file.absolutePath
+                        )
+                    }
+                } else {
+                    parseImageLut(file, id = file.name, fallbackName = fallback)
                 }
             }.onFailure {
                 Log.w(TAG, "Skipping invalid LUT ${file.name}", it)
             }.getOrNull()
+        }
+    }
+
+    fun parseImageLut(file: File, id: String, fallbackName: String): CubeLut {
+        val opts = BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+            inScaled = false
+            inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB)
+        }
+        val bmp = BitmapFactory.decodeFile(file.absolutePath, opts)
+            ?: error("Could not decode PNG LUT image")
+        try {
+            val w = bmp.width
+            val h = bmp.height
+            val pixels = IntArray(w * h)
+            bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+
+            if (w == h * h && h in 8..64) {
+                val size = h
+                val data = FloatArray(size * size * size * 3)
+                var outIdx = 0
+                for (b in 0 until size) {
+                    val xBase = b * size
+                    for (g in 0 until size) {
+                        val rowOff = g * w + xBase
+                        for (r in 0 until size) {
+                            val px = pixels[rowOff + r]
+                            data[outIdx++] = ((px shr 16) and 0xFF) * (1f / 255f)
+                            data[outIdx++] = ((px shr 8) and 0xFF) * (1f / 255f)
+                            data[outIdx++] = (px and 0xFF) * (1f / 255f)
+                        }
+                    }
+                }
+                return CubeLut(
+                    id = id,
+                    name = fallbackName.take(24),
+                    size = size,
+                    data = data,
+                    filePath = file.absolutePath,
+                    sourceFormat = "PNG"
+                )
+            }
+
+            if (w == h) {
+                val grid = when (w) {
+                    512 -> 8
+                    64 -> 4
+                    else -> {
+                        val root3 = Math.cbrt(w.toDouble() * h.toDouble()).roundToInt()
+                        val gCandidate = sqrt(root3.toDouble()).roundToInt()
+                        if (gCandidate * gCandidate == root3 && gCandidate * root3 == w) gCandidate else -1
+                    }
+                }
+                if (grid > 0) {
+                    val size = grid * grid
+                    val data = FloatArray(size * size * size * 3)
+                    var outIdx = 0
+                    for (b in 0 until size) {
+                        val tileRow = b / grid
+                        val tileCol = b % grid
+                        val xBase = tileCol * size
+                        val yBase = tileRow * size
+                        for (g in 0 until size) {
+                            val rowOff = (yBase + g) * w + xBase
+                            for (r in 0 until size) {
+                                val px = pixels[rowOff + r]
+                                data[outIdx++] = ((px shr 16) and 0xFF) * (1f / 255f)
+                                data[outIdx++] = ((px shr 8) and 0xFF) * (1f / 255f)
+                                data[outIdx++] = (px and 0xFF) * (1f / 255f)
+                            }
+                        }
+                    }
+                    return CubeLut(
+                        id = id,
+                        name = fallbackName.take(24),
+                        size = size,
+                        data = data,
+                        filePath = file.absolutePath,
+                        sourceFormat = "PNG"
+                    )
+                }
+            }
+
+            error("Unsupported PNG LUT dimensions ${w}x${h} (expected 512x512 AGC grid or NxN² strip)")
+        } finally {
+            bmp.recycle()
         }
     }
 
