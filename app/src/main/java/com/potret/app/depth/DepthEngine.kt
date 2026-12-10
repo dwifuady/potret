@@ -609,7 +609,6 @@ class DepthEngine(private val context: Context) {
         val opts = OrtSession.SessionOptions().apply {
             setIntraOpNumThreads(PotretWorkerPool.threadCount.coerceAtMost(6))
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            runCatching { addXnnpack(emptyMap()) }
         }
         ortSession = env.createSession(modelFile.absolutePath, opts)
     }
