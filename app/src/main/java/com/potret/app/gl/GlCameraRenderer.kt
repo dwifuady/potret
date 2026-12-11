@@ -75,8 +75,7 @@ private class TransitionShaderProgram(val id: Int) {
 private enum class LensTransitionPhase {
     IDLE,
     WAITING_NEW_LENS,
-    CROSSFADING,
-    HANDOFF_CROSSFADE
+    CROSSFADING
 }
 
 class GlCameraRenderer(
@@ -144,7 +143,7 @@ class GlCameraRenderer(
     private var transitionTexH = 0
     private var hasRenderedFirstFrame = false
     private var hasValidTransitionSnapshot = false
-    private var handoffCaptureActive = false
+    @Volatile private var isZoomAnimating = false
     private var transitionPhase = LensTransitionPhase.IDLE
     private var transSnapshotZoom = 1f
     private var transToZoom = 1f
@@ -155,7 +154,6 @@ class GlCameraRenderer(
     private var transStartMs = 0L
     private var transSessionReadyMs = 0L
     private var transCrossfadeStartMs = 0L
-    private var transHandoffDurationMs = 110L
     private var transAwaitingNewSession = false
     private var transNewLensFramesSeen = 0
     private val transitionTickRunnable = Runnable { onTransitionTick() }
@@ -275,7 +273,7 @@ class GlCameraRenderer(
             val now = SystemClock.uptimeMillis()
             val bakeCinemaBars = cinemaFrameMode == CinemaFrameMode.CINEMA_BARS
             when (transitionPhase) {
-                LensTransitionPhase.IDLE, LensTransitionPhase.HANDOFF_CROSSFADE -> {
+                LensTransitionPhase.IDLE -> {
                     if (captureSceneToTransitionFbo(bakeCinemaBars, previewZoomScale = 1f)) {
                         transSnapshotZoom = safeFrom
                         transStartScale = 1f
@@ -329,21 +327,8 @@ class GlCameraRenderer(
         }
     }
 
-    fun setHandoffCaptureActive(active: Boolean) {
-        glHandler.post {
-            handoffCaptureActive = active
-        }
-    }
-
-    fun triggerHandoffCrossfade(durationMs: Long = 110L) {
-        glHandler.post {
-            if (isReleased || isRecording || dualViewLayout != DualViewLayout.OFF) return@post
-            if (transitionPhase != LensTransitionPhase.IDLE || !hasValidTransitionSnapshot) return@post
-            transCrossfadeStartMs = SystemClock.uptimeMillis()
-            transHandoffDurationMs = durationMs.coerceIn(60L, 180L)
-            transitionPhase = LensTransitionPhase.HANDOFF_CROSSFADE
-            scheduleTransitionTick()
-        }
+    fun setZoomAnimating(animating: Boolean) {
+        isZoomAnimating = animating
     }
 
     fun requestSecondarySurfaceTexture(onReady: (SurfaceTexture) -> Unit) {
@@ -826,17 +811,6 @@ class GlCameraRenderer(
         }
 
         val bakeCinemaBars = cinemaFrameMode == CinemaFrameMode.CINEMA_BARS
-        if (handoffCaptureActive &&
-            transitionPhase == LensTransitionPhase.IDLE &&
-            hasRenderedFirstFrame &&
-            !isRecording &&
-            dualViewLayout == DualViewLayout.OFF &&
-            previewEglSurface != EGL14.EGL_NO_SURFACE
-        ) {
-            if (captureSceneToTransitionFbo(bakeCinemaBars, previewZoomScale = 1f)) {
-                hasValidTransitionSnapshot = true
-            }
-        }
 
         try {
             st.updateTexImage()
@@ -873,7 +847,7 @@ class GlCameraRenderer(
                             }
                         }
                     }
-                    LensTransitionPhase.CROSSFADING, LensTransitionPhase.HANDOFF_CROSSFADE -> {
+                    LensTransitionPhase.CROSSFADING -> {
                         renderTransitionFrame()
                         scheduleTransitionTick()
                     }
@@ -896,7 +870,7 @@ class GlCameraRenderer(
                 val lumaCb = onLumaSample
                 val wantSal = enableSaliencySampling && !isRecording && salCb != null
                 val wantLuma = enableLumaMetering && lumaCb != null
-                if ((wantSal || wantLuma) && saliencyFboId != 0) {
+                if ((wantSal || wantLuma) && saliencyFboId != 0 && !isZoomAnimating && transitionPhase == LensTransitionPhase.IDLE) {
                     val nowMs = android.os.SystemClock.uptimeMillis()
                     if (nowMs - lastSaliencyReadMs >= 180L) {
                         lastSaliencyReadMs = nowMs
@@ -1589,31 +1563,6 @@ class GlCameraRenderer(
                     if (u >= 1f) {
                         finishTransition()
                     }
-                }
-            }
-
-            LensTransitionPhase.HANDOFF_CROSSFADE -> {
-                val cfElapsed = (now - transCrossfadeStartMs).coerceAtLeast(0L)
-                val u = (cfElapsed / transHandoffDurationMs.toFloat()).coerceIn(0f, 1f)
-                val smooth = u * u * (3f - 2f * u)
-                val overlayAlpha = (1f - smooth).coerceIn(0f, 1f)
-                drawScene(
-                    prog = prog,
-                    targetWidth = previewWidth,
-                    targetHeight = previewHeight,
-                    rotationDeg = 0f,
-                    flipY = false,
-                    applyCinemaBars = bakeCinemaBars,
-                    isPreviewSurface = true,
-                    bypassGrading = bypassPreviewGrading,
-                    previewZoomScale = 1f
-                )
-                if (overlayAlpha > 0.005f) {
-                    drawTransitionOverlay(tProg, scale = 1f, alpha = overlayAlpha, blur = overlayAlpha * 0.0018f, blend = true)
-                }
-                EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
-                if (u >= 1f) {
-                    finishTransition()
                 }
             }
 

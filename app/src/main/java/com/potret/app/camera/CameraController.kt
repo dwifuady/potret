@@ -19,9 +19,11 @@ import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.MultiResolutionImageReader
 import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.DynamicRangeProfiles
 import android.hardware.camera2.params.MeteringRectangle
+import android.hardware.camera2.params.MultiResolutionStreamInfo
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.media.ImageReader
@@ -184,6 +186,8 @@ class CameraController(
     private var captureSession: CameraCaptureSession? = null
     private var imageReader: ImageReader? = null
     private var rawImageReader: ImageReader? = null
+    private var multiResRawReader: MultiResolutionImageReader? = null
+    private val physicalRawReaders = LinkedHashMap<String, ImageReader>()
     private var currentCharacteristics: CameraCharacteristics? = null
     private var vendorTagBinder: VendorTagBinder = VendorTagBinder(null)
 
@@ -225,6 +229,8 @@ class CameraController(
     private var isSessionUsingIdealRaw: Boolean = false
     private var isSessionUsingFilmRaw: Boolean = false
     private var boundFilmRawPhysicalId: String? = null
+    private var preferredFilmRawRouting: FilmRawRoutingMode = FilmRawRoutingMode.MULTI_RES
+    private var activeFilmRawRouting: FilmRawRoutingMode = FilmRawRoutingMode.SINGLE_PHYSICAL
     private var useFrontCamera = false
 
     @Volatile private var isAeAfLocked = false
@@ -281,12 +287,14 @@ class CameraController(
     private var rawBurstTimeoutRunnable: Runnable? = null
 
     private var lastZoomDispatchMs = 0L
+    private var lastRuntimeEmitMs = 0L
     private var zoomAnimator: ValueAnimator? = null
     private var sessionGeneration = 0L
     private var consecutiveCameraErrors = 0
     private var pendingReopenSessionRunnable: Runnable? = null
     private var pendingReopenCameraRunnable: Runnable? = null
     private val deferredCloseReaders = mutableListOf<ImageReader>()
+    private val deferredCloseMultiResReaders = mutableListOf<MultiResolutionImageReader>()
     private val deferredReleaseSurfaces = mutableListOf<Surface>()
 
     private val orientationListener = object : OrientationEventListener(context) {
@@ -644,7 +652,7 @@ class CameraController(
 
     fun animateZoomTo(targetRatio: Float) {
         val clamped = targetRatio.coerceIn(minZoom, maxZoom)
-        if (isSessionUsingFilmRaw && !useFrontCamera) {
+        if (isSessionUsingFilmRaw && !useFrontCamera && boundFilmRawPhysicalId != null) {
             val targetPhys = desiredPhysicalIdForZoom(clamped)
             if (targetPhys != null && targetPhys != boundFilmRawPhysicalId) {
                 val fromZoom = currentZoom
@@ -666,18 +674,12 @@ class CameraController(
             val startLog = ln(start)
             val endLog = ln(clamped)
             val logDist = abs(endLog - startLog)
-            val durationMs = (360f + logDist * 110f).toLong().coerceIn(360L, 580L)
-            val crossesPhysicalLens = !useFrontCamera &&
-                !isRecording &&
-                !isSessionUsingFilmRaw &&
-                desiredPhysicalIdForZoom(start) != desiredPhysicalIdForZoom(clamped)
-            if (crossesPhysicalLens) {
-                renderer.setHandoffCaptureActive(true)
-            }
+            val durationMs = (240f + logDist * 75f).toLong().coerceIn(240L, 360L)
+            renderer.setZoomAnimating(true)
 
             zoomAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
                 duration = durationMs
-                interpolator = PathInterpolator(0.25f, 0.1f, 0.25f, 1.0f)
+                interpolator = PathInterpolator(0.20f, 0.90f, 0.25f, 1.0f)
                 addUpdateListener { anim ->
                     val t = anim.animatedValue as Float
                     val zoom = exp(startLog + (endLog - startLog) * t).coerceIn(minZoom, maxZoom)
@@ -686,15 +688,11 @@ class CameraController(
                 }
                 addListener(object : AnimatorListenerAdapter() {
                     override fun onAnimationEnd(animation: Animator) {
-                        if (crossesPhysicalLens) {
-                            renderer.setHandoffCaptureActive(false)
-                        }
+                        renderer.setZoomAnimating(false)
                     }
 
                     override fun onAnimationCancel(animation: Animator) {
-                        if (crossesPhysicalLens) {
-                            renderer.setHandoffCaptureActive(false)
-                        }
+                        renderer.setZoomAnimating(false)
                     }
                 })
                 start()
@@ -706,19 +704,24 @@ class CameraController(
         val prevZoom = currentZoom
         val clamped = targetRatio.coerceIn(minZoom, maxZoom)
         currentZoom = clamped
-        emitRuntimeInfo()
 
-        if (isSessionUsingFilmRaw && !useFrontCamera) {
+        val now = SystemClock.uptimeMillis()
+        if (force || now - lastRuntimeEmitMs >= 33L) {
+            lastRuntimeEmitMs = now
+            emitRuntimeInfo()
+        }
+
+        if (isSessionUsingFilmRaw && !useFrontCamera && boundFilmRawPhysicalId != null) {
             val targetPhys = desiredPhysicalIdForZoom(clamped)
             if (targetPhys != null && targetPhys != boundFilmRawPhysicalId) {
+                emitRuntimeInfo()
                 renderer.beginLensTransition(fromZoom = prevZoom, toZoom = clamped)
                 reopenSession(immediate = false)
                 return
             }
         }
 
-        val now = SystemClock.uptimeMillis()
-        if (!force && now - lastZoomDispatchMs < 14L) return
+        if (!force && now - lastZoomDispatchMs < 16L) return
         lastZoomDispatchMs = now
 
         cameraHandler.post { updateRepeatingRequest() }
@@ -848,7 +851,19 @@ class CameraController(
                 activePhysicalId = activePhysicalId
             )
 
-            if (isSessionUsingFilmRaw && rawImageReader != null) {
+            val targetRawSurface: Surface? = when {
+                !isSessionUsingFilmRaw -> null
+                activeFilmRawRouting == FilmRawRoutingMode.MULTI_RES -> multiResRawReader?.surface
+                activeFilmRawRouting == FilmRawRoutingMode.MULTI_PHYSICAL -> {
+                    val phys = activePhysicalId?.takeIf { physicalRawReaders.containsKey(it) }
+                        ?: desiredPhysicalIdForZoom(zoomSnapshot)?.takeIf { physicalRawReaders.containsKey(it) }
+                        ?: physicalRawReaders.keys.firstOrNull()
+                    phys?.let { physicalRawReaders[it]?.surface }
+                }
+                else -> rawImageReader?.surface
+            }
+
+            if (isSessionUsingFilmRaw && targetRawSurface != null) {
                 if (activeRawBurst != null) return@post
                 try {
                     val wantBurst = enableBurstRaw && currentFlash != FlashMode.ON
@@ -859,7 +874,7 @@ class CameraController(
                     }
                     val requests = List(burstCount) {
                         device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-                            addTarget(rawImageReader!!.surface)
+                            addTarget(targetRawSurface)
                             previewInputSurface?.let { addTarget(it) }
                             set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
                             set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
@@ -1073,8 +1088,8 @@ class CameraController(
         val firstFrame = pairs.first().first
         val firstResult = pairs.first().second
         val physId = boundFilmRawPhysicalId
-            ?: firstResult?.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
             ?: firstFrame.activePhysicalId
+            ?: firstResult?.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
         val activeChars = runCatching {
             if (!firstFrame.isFront && !physId.isNullOrBlank()) {
                 cameraManager.getCameraCharacteristics(physId)
@@ -1655,6 +1670,17 @@ class CameraController(
         val targetFilmRawPhys = if (isPhotoLikeMode() && enableFilmRawPhoto && !useFrontCamera) {
             desiredPhysicalIdForZoom(currentZoom)
         } else null
+        val rearPhysIds = if (!useFrontCamera) {
+            listOfNotNull(uwPhysicalId, mainPhysicalId, telePhysicalId).distinct()
+        } else emptyList()
+        val multiResRawInfos = if (
+            isPhotoLikeMode() &&
+            enableFilmRawPhoto &&
+            !useFrontCamera &&
+            preferredFilmRawRouting == FilmRawRoutingMode.MULTI_RES
+        ) {
+            selectMultiResRawStreams(chars)
+        } else emptyList()
         val rawCharsForQuery = if (targetFilmRawPhys != null) {
             runCatching { cameraManager.getCameraCharacteristics(targetFilmRawPhys) }.getOrNull() ?: chars
         } else {
@@ -1662,7 +1688,14 @@ class CameraController(
         }
         val rawMap = rawCharsForQuery.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: map
         val rawSizes = rawMap.getOutputSizes(ImageFormat.RAW_SENSOR)?.toList() ?: emptyList()
-        val wantFilmRaw = isPhotoLikeMode() && enableFilmRawPhoto && rawSizes.isNotEmpty()
+        val wantFilmRaw = isPhotoLikeMode() && enableFilmRawPhoto && (rawSizes.isNotEmpty() || multiResRawInfos.isNotEmpty())
+        val chosenRawRouting = when {
+            !wantFilmRaw -> FilmRawRoutingMode.SINGLE_PHYSICAL
+            useFrontCamera -> FilmRawRoutingMode.SINGLE_PHYSICAL
+            preferredFilmRawRouting == FilmRawRoutingMode.MULTI_RES && multiResRawInfos.size >= 2 -> FilmRawRoutingMode.MULTI_RES
+            preferredFilmRawRouting != FilmRawRoutingMode.SINGLE_PHYSICAL && rearPhysIds.size >= 2 -> FilmRawRoutingMode.MULTI_PHYSICAL
+            else -> FilmRawRoutingMode.SINGLE_PHYSICAL
+        }
         val wantHorizonLock = currentMode == CaptureMode.VIDEO &&
             currentVideoStabilization == VideoStabilizationMode.HORIZON_LOCK &&
             vendorCaps.supportsHorizonLock &&
@@ -1679,10 +1712,11 @@ class CameraController(
         val wantIdealRaw = wantFilmRaw && enableIdealRaw && vendorCaps.supportsIdealRaw && !useFrontCamera
 
         isSessionUsingFilmRaw = wantFilmRaw
+        activeFilmRawRouting = chosenRawRouting
         isSessionUsingHorizonLock = wantHorizonLock
         isSessionUsingHardwareHdr = wantHwHdr
         isSessionUsingIdealRaw = wantIdealRaw
-        boundFilmRawPhysicalId = if (wantFilmRaw) targetFilmRawPhys else null
+        boundFilmRawPhysicalId = if (wantFilmRaw && chosenRawRouting == FilmRawRoutingMode.SINGLE_PHYSICAL) targetFilmRawPhys else null
         if (boundFilmRawPhysicalId != null) {
             activePhysicalId = boundFilmRawPhysicalId
             renderer.setActiveLensRole(lensRoleForPhysicalId(boundFilmRawPhysicalId))
@@ -1693,7 +1727,7 @@ class CameraController(
             if (wantHlg10) {
                 dynamicRangeProfile = DynamicRangeProfiles.HLG10
             }
-            if (wantFilmRaw && targetFilmRawPhys != null) {
+            if (wantFilmRaw && chosenRawRouting == FilmRawRoutingMode.SINGLE_PHYSICAL && targetFilmRawPhys != null) {
                 setPhysicalCameraId(targetFilmRawPhys)
             }
         }
@@ -1701,60 +1735,85 @@ class CameraController(
         val outputs = mutableListOf(previewConfig)
 
         if (wantFilmRaw) {
-            val chosenRaw = rawSizes
-                .filter { it.width <= 4200 }
-                .maxByOrNull { it.width * it.height }
-                ?: rawSizes.minByOrNull { it.width * it.height }
-                ?: rawSizes.first()
-            val rReader = ImageReader.newInstance(chosenRaw.width, chosenRaw.height, ImageFormat.RAW_SENSOR, 6)
-            rReader.setOnImageAvailableListener({ r ->
-                val image = r.acquireNextImage() ?: return@setOnImageAvailableListener
-                try {
-                    val plane = image.planes[0]
-                    val byteBuf = plane.buffer.order(ByteOrder.LITTLE_ENDIAN)
-                    val shortBuf = byteBuf.asShortBuffer()
-                    val shorts = ShortArray(shortBuf.remaining())
-                    shortBuf.get(shorts)
-
-                    val rowStrideShorts = plane.rowStride / 2
-                    val rotDeg = if (useFrontCamera) {
-                        (sensorOrient - deviceRotationDegrees + 360) % 360
+            var configuredMulti = false
+            if (chosenRawRouting == FilmRawRoutingMode.MULTI_RES) {
+                runCatching {
+                    val mReader = MultiResolutionImageReader(multiResRawInfos, ImageFormat.RAW_SENSOR, 6)
+                    mReader.setOnImageAvailableListener({ r ->
+                        val streamPhysId = runCatching { mReader.getStreamInfoForImageReader(r).physicalCameraId }.getOrNull()
+                        handleRawImageAvailable(r, sensorOrient, streamPhysId)
+                    }, { runnable -> cameraHandler.post(runnable) })
+                    val multiOutputs = OutputConfiguration.createInstancesForMultiResolutionOutput(mReader)
+                    if (multiOutputs.isNotEmpty()) {
+                        multiResRawReader = mReader
+                        outputs.addAll(multiOutputs)
+                        configuredMulti = true
+                        Log.i(TAG, "Configuring Film RAW via MultiResolutionImageReader (${multiResRawInfos.size} lenses)")
                     } else {
-                        (sensorOrient + deviceRotationDegrees) % 360
+                        runCatching { mReader.close() }
                     }
-
-                    val pendingFrame = PendingRawFrame(
-                        rawShorts = shorts,
-                        width = image.width,
-                        height = image.height,
-                        rowStrideShorts = rowStrideShorts,
-                        timestampNs = image.timestamp,
-                        rotationDegrees = rotDeg,
-                        zoomRatio = currentZoom,
-                        activePhysicalId = boundFilmRawPhysicalId ?: activePhysicalId,
-                        isFront = useFrontCamera,
-                        look = currentLook,
-                        style = currentStyle,
-                        customLut = currentCustomLut,
-                        lutStrength = currentLutStrength,
-                        rawSettings = filmRawSettings,
-                        isIdealRaw = isSessionUsingIdealRaw
-                    )
-                    pendingRawFrames[pendingFrame.timestampNs] = pendingFrame
-                    pendingRawFrameInsertedAtMs[pendingFrame.timestampNs] = SystemClock.uptimeMillis()
-                    trimPendingRawQueues()
-                } finally {
-                    image.close()
-                }
-                tryPairAndDispatchPendingRaw()
-            }, cameraHandler)
-            rawImageReader = rReader
-            val rawConfig = OutputConfiguration(rReader.surface).apply {
-                if (targetFilmRawPhys != null) {
-                    setPhysicalCameraId(targetFilmRawPhys)
+                }.onFailure { err ->
+                    Log.w(TAG, "MultiResolutionImageReader init failed, falling back", err)
                 }
             }
-            outputs.add(rawConfig)
+
+            if (!configuredMulti && chosenRawRouting != FilmRawRoutingMode.SINGLE_PHYSICAL && rearPhysIds.size >= 2) {
+                val builtOutputs = mutableListOf<OutputConfiguration>()
+                for (pid in rearPhysIds) {
+                    val pChars = runCatching { cameraManager.getCameraCharacteristics(pid) }.getOrNull() ?: continue
+                    val pMap = pChars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: continue
+                    val pSizes = pMap.getOutputSizes(ImageFormat.RAW_SENSOR)?.toList() ?: continue
+                    val best = pSizes.filter { it.width <= 4200 }.maxByOrNull { it.width * it.height }
+                        ?: pSizes.minByOrNull { it.width * it.height }
+                        ?: continue
+                    val pReader = ImageReader.newInstance(best.width, best.height, ImageFormat.RAW_SENSOR, 5)
+                    pReader.setOnImageAvailableListener({ r ->
+                        handleRawImageAvailable(r, sensorOrient, pid)
+                    }, cameraHandler)
+                    physicalRawReaders[pid] = pReader
+                    builtOutputs.add(
+                        OutputConfiguration(pReader.surface).apply {
+                            setPhysicalCameraId(pid)
+                        }
+                    )
+                }
+                if (builtOutputs.size >= 2) {
+                    activeFilmRawRouting = FilmRawRoutingMode.MULTI_PHYSICAL
+                    outputs.addAll(builtOutputs)
+                    configuredMulti = true
+                    Log.i(TAG, "Configuring Film RAW via Multi-Physical RAW (${builtOutputs.size} lenses)")
+                } else {
+                    physicalRawReaders.values.forEach { runCatching { it.close() } }
+                    physicalRawReaders.clear()
+                }
+            }
+
+            if (!configuredMulti) {
+                activeFilmRawRouting = FilmRawRoutingMode.SINGLE_PHYSICAL
+                boundFilmRawPhysicalId = targetFilmRawPhys
+                if (targetFilmRawPhys != null) {
+                    activePhysicalId = targetFilmRawPhys
+                    renderer.setActiveLensRole(lensRoleForPhysicalId(targetFilmRawPhys))
+                    previewConfig.setPhysicalCameraId(targetFilmRawPhys)
+                }
+                val chosenRaw = rawSizes
+                    .filter { it.width <= 4200 }
+                    .maxByOrNull { it.width * it.height }
+                    ?: rawSizes.minByOrNull { it.width * it.height }
+                    ?: rawSizes.first()
+                val rReader = ImageReader.newInstance(chosenRaw.width, chosenRaw.height, ImageFormat.RAW_SENSOR, 6)
+                rReader.setOnImageAvailableListener({ r ->
+                    handleRawImageAvailable(r, sensorOrient, targetFilmRawPhys)
+                }, cameraHandler)
+                rawImageReader = rReader
+                val rawConfig = OutputConfiguration(rReader.surface).apply {
+                    if (targetFilmRawPhys != null) {
+                        setPhysicalCameraId(targetFilmRawPhys)
+                    }
+                }
+                outputs.add(rawConfig)
+                Log.i(TAG, "Configuring Film RAW via Single-Physical RAW (phys=$targetFilmRawPhys)")
+            }
         } else if (!wantHlg10 && !isDualVideo && !wantSlowMo) {
             val jpegSizes = map.getOutputSizes(ImageFormat.JPEG)?.toList() ?: emptyList()
             val chosenJpeg = jpegSizes
@@ -1830,6 +1889,16 @@ class CameraController(
                             isSessionUsingXiaomiLog = false
                             renderer.setLogMonitoringState(false, enableLogMonitorLut)
                             onError("10-bit Xiaomi Log not accepted for this mode")
+                            createSessionInternal()
+                        }
+                        wantFilmRaw && activeFilmRawRouting == FilmRawRoutingMode.MULTI_RES -> {
+                            Log.w(TAG, "Multi-Res Film RAW rejected by HAL; falling back to Multi-Physical RAW")
+                            preferredFilmRawRouting = FilmRawRoutingMode.MULTI_PHYSICAL
+                            createSessionInternal()
+                        }
+                        wantFilmRaw && activeFilmRawRouting == FilmRawRoutingMode.MULTI_PHYSICAL -> {
+                            Log.w(TAG, "Multi-Physical Film RAW rejected by HAL; falling back to Single-Physical RAW")
+                            preferredFilmRawRouting = FilmRawRoutingMode.SINGLE_PHYSICAL
                             createSessionInternal()
                         }
                         wantIdealRaw -> {
@@ -1957,6 +2026,9 @@ class CameraController(
                 set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
                 applyVideoStabilization(this, chars, disableEis = isDualVideo)
             } else {
+                bestPhotoPreviewFpsRange(chars)?.let { fpsRange ->
+                    set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
+                }
                 set(
                     CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
                     CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
@@ -2284,12 +2356,8 @@ class CameraController(
 
             val physId = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
             if (physId != activePhysicalId) {
-                val prevPhys = activePhysicalId
                 activePhysicalId = physId
                 renderer.setActiveLensRole(lensRoleForPhysicalId(physId))
-                if (prevPhys != null && physId != null && !isSessionUsingFilmRaw && !isRecording) {
-                    renderer.triggerHandoffCrossfade(110L)
-                }
                 emitRuntimeInfo()
             }
 
@@ -2588,6 +2656,79 @@ class CameraController(
         }
     }
 
+    private fun selectMultiResRawStreams(chars: CameraCharacteristics): List<MultiResolutionStreamInfo> {
+        val multiResMap = chars.get(CameraCharacteristics.SCALER_MULTI_RESOLUTION_STREAM_CONFIGURATION_MAP)
+            ?: return emptyList()
+        val allInfos = runCatching { multiResMap.getOutputInfo(ImageFormat.RAW_SENSOR) }.getOrNull()
+            ?: return emptyList()
+        if (allInfos.isEmpty()) return emptyList()
+        val byPhys = allInfos.groupBy { it.physicalCameraId }
+        val wantedPhys = listOfNotNull(uwPhysicalId, mainPhysicalId, telePhysicalId).distinct()
+        val keysToUse = if (wantedPhys.size >= 2 && wantedPhys.all { byPhys.containsKey(it) }) {
+            wantedPhys
+        } else {
+            byPhys.keys.sorted()
+        }
+        val chosen = mutableListOf<MultiResolutionStreamInfo>()
+        for (pid in keysToUse) {
+            val infos = byPhys[pid] ?: continue
+            val best = infos.filter { it.width <= 4200 }.maxByOrNull { it.width * it.height }
+                ?: infos.minByOrNull { it.width * it.height }
+            if (best != null) chosen.add(best)
+        }
+        return if (chosen.size >= 2) chosen else emptyList()
+    }
+
+    private fun bestPhotoPreviewFpsRange(chars: CameraCharacteristics?): Range<Int>? {
+        val ranges = chars?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: return null
+        return ranges
+            .filter { it.upper == 60 && it.lower <= 15 }
+            .minByOrNull { it.lower }
+            ?: ranges.filter { it.upper == 30 && it.lower <= 15 }.minByOrNull { it.lower }
+    }
+
+    private fun handleRawImageAvailable(r: ImageReader, sensorOrient: Int, explicitPhysId: String?) {
+        val image = r.acquireNextImage() ?: return
+        try {
+            val plane = image.planes[0]
+            val byteBuf = plane.buffer.order(ByteOrder.LITTLE_ENDIAN)
+            val shortBuf = byteBuf.asShortBuffer()
+            val shorts = ShortArray(shortBuf.remaining())
+            shortBuf.get(shorts)
+
+            val rowStrideShorts = plane.rowStride / 2
+            val rotDeg = if (useFrontCamera) {
+                (sensorOrient - deviceRotationDegrees + 360) % 360
+            } else {
+                (sensorOrient + deviceRotationDegrees) % 360
+            }
+
+            val pendingFrame = PendingRawFrame(
+                rawShorts = shorts,
+                width = image.width,
+                height = image.height,
+                rowStrideShorts = rowStrideShorts,
+                timestampNs = image.timestamp,
+                rotationDegrees = rotDeg,
+                zoomRatio = currentZoom,
+                activePhysicalId = explicitPhysId ?: boundFilmRawPhysicalId ?: activePhysicalId,
+                isFront = useFrontCamera,
+                look = currentLook,
+                style = currentStyle,
+                customLut = currentCustomLut,
+                lutStrength = currentLutStrength,
+                rawSettings = filmRawSettings,
+                isIdealRaw = isSessionUsingIdealRaw
+            )
+            pendingRawFrames[pendingFrame.timestampNs] = pendingFrame
+            pendingRawFrameInsertedAtMs[pendingFrame.timestampNs] = SystemClock.uptimeMillis()
+            trimPendingRawQueues()
+        } finally {
+            image.close()
+        }
+        tryPairAndDispatchPendingRaw()
+    }
+
     private fun prepareSessionSwitchInternal() {
         sessionGeneration++
         rawSweepRunnable?.let { cameraHandler.removeCallbacks(it) }
@@ -2604,12 +2745,22 @@ class CameraController(
         imageReader = null
         rawImageReader?.let { deferredCloseReaders.add(it) }
         rawImageReader = null
+        multiResRawReader?.let { deferredCloseMultiResReaders.add(it) }
+        multiResRawReader = null
+        if (physicalRawReaders.isNotEmpty()) {
+            deferredCloseReaders.addAll(physicalRawReaders.values)
+            physicalRawReaders.clear()
+        }
     }
 
     private fun flushDeferredResources() {
         if (deferredCloseReaders.isNotEmpty()) {
             deferredCloseReaders.forEach { r -> runCatching { r.close() } }
             deferredCloseReaders.clear()
+        }
+        if (deferredCloseMultiResReaders.isNotEmpty()) {
+            deferredCloseMultiResReaders.forEach { r -> runCatching { r.close() } }
+            deferredCloseMultiResReaders.clear()
         }
         if (deferredReleaseSurfaces.isNotEmpty()) {
             deferredReleaseSurfaces.forEach { s -> runCatching { s.release() } }
@@ -2636,6 +2787,12 @@ class CameraController(
         imageReader = null
         runCatching { rawImageReader?.close() }
         rawImageReader = null
+        runCatching { multiResRawReader?.close() }
+        multiResRawReader = null
+        if (physicalRawReaders.isNotEmpty()) {
+            physicalRawReaders.values.forEach { r -> runCatching { r.close() } }
+            physicalRawReaders.clear()
+        }
         runCatching { previewInputSurface?.release() }
         previewInputSurface = null
         previewInputSurfaceOwner = null
@@ -2645,7 +2802,7 @@ class CameraController(
     private fun closeCameraInternal() {
         pendingReopenCameraRunnable?.let { cameraHandler.removeCallbacks(it) }
         pendingReopenCameraRunnable = null
-        renderer.setHandoffCaptureActive(false)
+        renderer.setZoomAnimating(false)
         renderer.cancelLensTransition()
         isOpeningCamera = false
         closeSecondaryCameraInternal()
@@ -2685,6 +2842,12 @@ class CameraController(
                 evRange = evMin..evMax
             )
         )
+    }
+
+    private enum class FilmRawRoutingMode {
+        MULTI_RES,
+        MULTI_PHYSICAL,
+        SINGLE_PHYSICAL
     }
 
     companion object {
