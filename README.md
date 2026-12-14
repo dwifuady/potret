@@ -23,7 +23,7 @@ Designed around a matte obsidian viewfinder, progressive disclosure, and direct 
 ### Composition & Optics
 - **Curved Zoom Wheel**: Log-space damped transitions across `0.6x · 1x · 2.6x · 5x`, pinch zoom, and tap-active-pill / drag tactile zoom arc.
 - **Composition Coach**: Horizon & top-down flat-lay level sensor, Smart Frame subject target ring (Camera2 face eye-line priority + 64×48 saliency fallback), rule-of-thirds grid, and a 4-card Quick Framing Guide.
-- **Hardware Diagnostics**: Built-in Xiaomi 15 Camera2 capability probe with one-tap JSON export.
+- **Hardware Diagnostics**: Built-in Xiaomi 15 Camera2 + Camera Extensions capability probe with one-tap JSON export (reports whether the OEM `NIGHT`/`HDR`/`BOKEH` extension path is exposed — the gating signal for third-party apps like Instagram).
 - **In-App Auto-Updates**: Quietly checks GitHub Releases (`dwifuady/potret`) for newer versions and downloads/installs signed APKs directly inside Settings → App Updates.
 
 ## Build, Release & Sideload

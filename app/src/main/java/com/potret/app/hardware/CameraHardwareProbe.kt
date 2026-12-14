@@ -49,6 +49,7 @@ data class CameraSpec(
     val fpsRanges: List<String>,
     val highSpeed120Sizes: List<String> = emptyList(),
     val stabilizationModes: List<String> = emptyList(),
+    val extensionModes: List<String> = emptyList(),
     val sensorOrientation: Int
 )
 
@@ -69,6 +70,9 @@ data class HardwareProbeReport(
     val supportsSlowMo120: Boolean = false,
     val slowMo120BestSize: String? = null,
     val vendorCapabilities: VendorCapabilities = VendorCapabilities(),
+    val supportsRearCameraExtensions: Boolean = false,
+    val supportsRearNightExtension: Boolean = false,
+    val rearNightExtensionMaxJpeg: String? = null,
     val cameras: List<CameraSpec>,
     val recommendedLensPresets: List<LensPreset>
 )
@@ -93,10 +97,13 @@ object CameraHardwareProbe {
         }
 
         val physicalToInspect = linkedSetOf<String>()
+        val extensionCapsById = logicalIds.associateWith { id ->
+            CameraExtensionProbe.probe(cameraManager, id)
+        }
         for (id in logicalIds) {
             seenIds.add(id)
             val chars = cameraManager.getCameraCharacteristics(id)
-            val spec = buildSpec(id, chars, isPhysicalOnly = false)
+            val spec = buildSpec(id, chars, isPhysicalOnly = false, extensionModes = extensionCapsById[id]?.modes ?: emptyList())
             specs.add(spec)
             physicalToInspect.addAll(spec.physicalIds)
         }
@@ -105,7 +112,7 @@ object CameraHardwareProbe {
             if (physId !in seenIds) {
                 runCatching {
                     val chars = cameraManager.getCameraCharacteristics(physId)
-                    specs.add(buildSpec(physId, chars, isPhysicalOnly = true))
+                    specs.add(buildSpec(physId, chars, isPhysicalOnly = true, extensionModes = emptyList()))
                     seenIds.add(physId)
                 }
             }
@@ -118,6 +125,7 @@ object CameraHardwareProbe {
         val backSpec = specs.firstOrNull { it.id == backId }
         val backChars = runCatching { cameraManager.getCameraCharacteristics(backId) }.getOrNull()
         val vendorCaps = XiaomiVendorTags.probeCapabilities(backChars)
+        val backExt = extensionCapsById[backId] ?: ExtensionCapabilities()
         val minZoom = backSpec?.minZoomRatio ?: 1.0f
         val maxZoom = backSpec?.maxZoomRatio ?: 10.0f
         val supportsHlg = backSpec?.dynamicRangeProfiles?.contains("HLG10") == true
@@ -147,6 +155,9 @@ object CameraHardwareProbe {
             supportsSlowMo120 = bestSlowMoSize != null,
             slowMo120BestSize = bestSlowMoSize,
             vendorCapabilities = vendorCaps,
+            supportsRearCameraExtensions = backExt.supported,
+            supportsRearNightExtension = backExt.nightAvailable,
+            rearNightExtensionMaxJpeg = backExt.nightJpegMaxSize,
             cameras = specs,
             recommendedLensPresets = presets
         )
@@ -157,7 +168,8 @@ object CameraHardwareProbe {
     private fun buildSpec(
         id: String,
         chars: CameraCharacteristics,
-        isPhysicalOnly: Boolean
+        isPhysicalOnly: Boolean,
+        extensionModes: List<String>
     ): CameraSpec {
         val facing = when (chars.get(CameraCharacteristics.LENS_FACING)) {
             CameraCharacteristics.LENS_FACING_BACK -> "BACK"
@@ -294,6 +306,7 @@ object CameraHardwareProbe {
             fpsRanges = fps,
             highSpeed120Sizes = hs120Sizes,
             stabilizationModes = stabModes,
+            extensionModes = extensionModes,
             sensorOrientation = sensorOrientation
         )
     }

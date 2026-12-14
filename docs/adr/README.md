@@ -10,3 +10,4 @@ Non-obvious engineering decisions migrated out of inline code comments into dura
 | [ADR-004](./ADR-004-optical-portrait-guided-depth-and-bokeh.md) | Edge-Aware Guided Depth & Linear-Light Circular Disc Bokeh | Accepted | `DepthEngine.kt` |
 | [ADR-005](./ADR-005-cinema-slow-mo-and-gpu-video-pipeline.md) | Regular-Session 2.5x Cinema Slow-Mo & GPU Video Pipeline | Accepted | `CameraController.kt`, `GlCameraRenderer.kt`, `VideoRecorder.kt`, `CubeLut.kt`, `ColorLook.kt` |
 | [ADR-006](./ADR-006-composition-coach-saliency-and-hysteresis.md) | Composition Coach Face Priority, Saliency & Hysteresis | Accepted | `SmartFrameAnalyzer.kt`, `LevelSensor.kt` |
+| [ADR-007](./ADR-007-camera-extension-probe.md) | Camera Extensions Capability Probe (Night Mode Path) | Accepted | `CameraExtensionProbe.kt`, `CameraHardwareProbe.kt`, `CameraScreen.kt` |

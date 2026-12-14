@@ -2722,6 +2722,13 @@ private fun SettingsAndHardwareSheet(
             DiagnosticLine("Horizon Lock EIS", if (report.vendorCapabilities.supportsHorizonLock) "UNLOCKED" else "Not exposed")
             DiagnosticLine("Hardware HDR (ISP)", if (report.vendorCapabilities.supportsHardwareVideoHdr || report.vendorCapabilities.supportsHardwarePhotoHdr) "UNLOCKED" else "Not exposed")
             DiagnosticLine("Spectra Ideal RAW", if (report.vendorCapabilities.supportsIdealRaw) "UNLOCKED" else "Not exposed")
+            val extensionSummary = report.cameras.firstOrNull { it.id == report.logicalBackCameraId }
+                ?.extensionModes?.joinToString("/") ?: ""
+            DiagnosticLine("Camera Extensions", if (extensionSummary.isBlank()) "Not exposed" else extensionSummary)
+            DiagnosticLine(
+                "Night Mode Extension",
+                if (report.supportsRearNightExtension) "UNLOCKED • ${report.rearNightExtensionMaxJpeg ?: "?"} JPEG" else "Not exposed"
+            )
             DiagnosticLine("Dual-View Concurrent", if (report.supportsConcurrentDualView) "UNLOCKED (Rear + Front)" else "Not exposed")
             DiagnosticLine("Slow-Mo Engine", "2.5× Cinema (60→24fps, Full LUTs)")
             DiagnosticLine(
