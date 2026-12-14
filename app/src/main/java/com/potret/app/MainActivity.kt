@@ -1,7 +1,9 @@
 package com.potret.app
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -40,12 +42,14 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.potret.app.ui.CameraScreen
 import com.potret.app.ui.CameraViewModel
+import com.potret.app.ui.ImportShareScreen
 import com.potret.app.ui.theme.PotretColors
 import com.potret.app.ui.theme.PotretTheme
 
 class MainActivity : ComponentActivity() {
 
     private val viewModel: CameraViewModel by viewModels()
+    private var incomingShare: SharedIncoming? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -54,6 +58,21 @@ class MainActivity : ComponentActivity() {
             isAppearanceLightStatusBars = false
             isAppearanceLightNavigationBars = false
             systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        }
+
+        incomingShare = extractSharedMedia(intent)
+        val shared = incomingShare
+        if (shared != null) {
+            setContent {
+                PotretTheme {
+                    ImportShareScreen(
+                        sourceUri = shared.uri,
+                        mimeType = shared.mimeType,
+                        onClose = { finish() }
+                    )
+                }
+            }
+            return
         }
 
         setContent {
@@ -161,6 +180,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (incomingShare != null) return
         viewModel.startSensors()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
             PackageManager.PERMISSION_GRANTED
@@ -171,7 +191,21 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         super.onPause()
+        if (incomingShare != null) return
         viewModel.stopSensors()
         viewModel.cameraController.stop()
     }
+}
+
+private data class SharedIncoming(
+    val uri: Uri,
+    val mimeType: String
+)
+
+private fun extractSharedMedia(intent: Intent?): SharedIncoming? {
+    if (intent?.action != Intent.ACTION_SEND) return null
+    val stream = runCatching {
+        intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+    }.getOrNull() ?: return null
+    return SharedIncoming(stream, intent.type ?: "video/*")
 }
